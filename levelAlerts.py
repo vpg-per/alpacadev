@@ -23,10 +23,14 @@ Which bars are examined (state-driven, no re-alerts)
   (optionally re-arming after rearm_min), and a daily alert cap.
 
 Sessions (config.LEVEL_SESSIONS) decide which families are watched and with
-what tolerance; the after-hours session ships disabled. A level only counts
-for bars that start after it exists (pre-market levels from 09:30, opening
-range from 10:00, today's regular-session levels from 16:00), so a bar can
-never "touch" a level that it helped to create.
+what tolerance (regular session only; no level alerts after 16:00). A level
+only counts for bars that start after it exists (pre-market levels from
+09:30, opening range from 10:00), so a bar can never "touch" a level that it
+helped to create.
+
+Fewer alerts: levels that sit within levels.MERGE_PCT of each other are ONE
+level ("PDL+PDC"), so a bar touching both alerts once; once any member of a
+merged level has alerted, the whole level is considered alerted for the day.
 
 The state dict is JSON-serialisable; check_levels never mutates the one you
 pass in -- commit the returned one only after the alert was delivered.
@@ -43,10 +47,8 @@ import config
 from levels import (
     OPENING_RANGE_END,
     PREMARKET_READY,
-    REGULAR_END,
-    REGULAR_START,
     SupportResistance,
-    pivot_point,
+    cluster_levels,
 )
 
 MIDNIGHT = dt_time(0, 0)
@@ -55,7 +57,6 @@ MIDNIGHT = dt_time(0, 0)
 VALID_FROM = {
     "PMH": PREMARKET_READY, "PML": PREMARKET_READY,
     "ORH": OPENING_RANGE_END, "ORL": OPENING_RANGE_END,
-    "TDH": REGULAR_END, "TDL": REGULAR_END, "TDC": REGULAR_END,
 }
 DYNAMIC = {"DH", "DL"}   # running day extremes: "touching" them is meaningless
 
@@ -120,29 +121,23 @@ class LevelEvent:
 def collect_levels(df: pd.DataFrame, sr: SupportResistance,
                    now: pd.Timestamp) -> dict[str, tuple[float, dt_time]]:
     """{name: (value, valid_from)} of every static level available at `now`:
-    the families levels.build_levels labelled, plus R1/S1, plus today's
-    regular-session TDH/TDL/TDC once 16:00 has passed."""
+    the families levels.build_levels labelled (PDH PDL PDC, PMH PML from
+    09:30, ORH ORL from 10:00 once complete). `df` and `now` are kept for
+    API compatibility; no pivot or after-hours levels are produced."""
     values = {k: v for k, v in sr.labeled().items() if k not in DYNAMIC}
-
-    prev = sr.previous_day
-    piv = pivot_point(prev.high, prev.low, prev.close)
-    values["R1"], values["S1"] = piv["R1"], piv["S1"]
-
-    if now.time() >= REGULAR_END:
-        mask = (df.index.date == sr.day) & (df.index.time >= REGULAR_START) \
-               & (df.index.time < REGULAR_END)
-        reg = df.loc[mask]
-        if not reg.empty:
-            values["TDH"] = round(float(reg["high"].max()), 2)
-            values["TDL"] = round(float(reg["low"].min()), 2)
-            values["TDC"] = round(float(reg["close"].iloc[-1]), 2)
-
     return {name: (val, VALID_FROM.get(name, MIDNIGHT)) for name, val in values.items()}
 
 
 # --------------------------------------------------------------------------
 # Touch detection
 # --------------------------------------------------------------------------
+def _blocked(last, bar_end: pd.Timestamp, rearm_min: float) -> bool:
+    """True if this level already alerted and may not alert again yet."""
+    if last is None:
+        return False
+    return rearm_min <= 0 or (bar_end - pd.Timestamp(last)) < pd.Timedelta(minutes=rearm_min)
+
+
 def check_levels(
     symbol: str,
     df: pd.DataFrame,
@@ -193,30 +188,27 @@ def check_levels(
         ref = pc if has_pc else bar["open"]
         bar_end = ts + step
 
-        for name in rule.families:
-            if name not in levels:
-                continue
-            value, valid_from = levels[name]
-            if ts.time() < valid_from:
-                continue
+        # Levels valid for this bar, near-coincident ones merged ("PDL+PDC").
+        avail = [(n, levels[n][0]) for n in rule.families
+                 if n in levels and ts.time() >= levels[n][1]]
+        for label, value in cluster_levels(avail):
             tol = value * rule.tol_pct / 100.0
             if not (low <= value + tol and high >= value - tol):
                 continue
 
-            key = f"{name}|{rule.name}"
-            last = st["touched"].get(key)
-            if last is not None:
-                if s.rearm_min <= 0 or (bar_end - pd.Timestamp(last)) < pd.Timedelta(minutes=s.rearm_min):
-                    continue
+            keys = [f"{m}|{rule.name}" for m in label.split("+")]
+            if any(_blocked(st["touched"].get(k), bar_end, s.rearm_min) for k in keys):
+                continue
             if st["count"] >= s.max_alerts_per_day:
                 continue
 
             approach = ("from below" if ref < value - tol
                         else "from above" if ref > value + tol else "at the level")
-            events.append(LevelEvent(symbol, name, value, rule.name, ts,
+            events.append(LevelEvent(symbol, label, value, rule.name, ts,
                                      float(bar["open"]), float(bar["high"]),
                                      float(bar["low"]), float(bar["close"]), approach))
-            st["touched"][key] = bar_end.isoformat()
+            for k in keys:
+                st["touched"][k] = bar_end.isoformat()
             st["count"] += 1
 
     st["cursor"] = (closed.index[-1] + step).isoformat()
@@ -224,11 +216,11 @@ def check_levels(
 
 
 # --------------------------------------------------------------------------
-# Message text (no '+', '&' or '#': the Telegram URL is not percent-encoded)
+# Message text (kept short; AlertManager posts it URL-safe, so '+' is fine)
 # --------------------------------------------------------------------------
 def format_events(symbol: str, events: list[LevelEvent]) -> str:
-    """One line per bar:
-    'SPY level touch (11:40): PDH 602.10 from below, R1 602.15 from below | bar H 602.12 L 601.80 C 601.95'"""
+    """One short line per bar:
+    'SPY touched PDH 602.10 from below, PDL+PDC 598.50 from above (11:40)'"""
     by_bar: dict[pd.Timestamp, list[LevelEvent]] = {}
     for e in events:
         by_bar.setdefault(e.bar_time, []).append(e)
@@ -237,7 +229,5 @@ def format_events(symbol: str, events: list[LevelEvent]) -> str:
     for ts, evs in sorted(by_bar.items()):
         tag = "" if evs[0].session == "regular" else f" [{evs[0].session}]"
         touched = ", ".join(f"{e.level} {e.value:.2f} {e.approach}" for e in evs)
-        b = evs[0]
-        lines.append(f"{symbol} level touch ({ts:%H:%M}){tag}: {touched} | "
-                     f"bar H {b.high:.2f} L {b.low:.2f} C {b.close:.2f}")
+        lines.append(f"{symbol} touched {touched} ({ts:%H:%M}){tag}")
     return "\n".join(lines)

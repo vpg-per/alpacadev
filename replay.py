@@ -21,11 +21,12 @@ and ignores spreads, slippage and commissions.
 
 S/R levels (levels.py) are computed for every alert with the SAME time gates
 a live run would have had at that moment (pre-market from 09:30, opening
-range from 10:00, day high/low incl. pre-market from 11:45). The printed
-table shows only the 2 nearest resistances and 2 nearest supports around
-the alert's close (nearR/nearR2/nearS/nearS2, with %-distances); the --csv
-file keeps the full labeled set (PDH/PDL/PDC/P/PMH/PML/ORH/ORL/DH/DL) for
-deeper analysis.
+range from 10:00 once the 09:55 bar is present, regular-session day
+high/low from 13:00). The printed table shows the 2 nearest resistances and
+2 nearest supports around the alert's close, chosen exactly like the
+Telegram message (nearR/nearR2/nearS/nearS2); the --csv file also has their
+labels (*_lbl), %-distances (*_pct) and the full labeled set
+(PDH/PDL/PDC/PMH/PML/ORH/ORL/DH/DL).
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ import pandas as pd
 
 import config
 from dataAnalyzer import AnalyzerSettings, SignalAnalyzer
-from levels import build_levels, distance_to_level, nearest_levels
+from levels import build_levels, distance_to_level, nearest_named
 
 log = logging.getLogger("replay")
 BASE_STEP = pd.Timedelta(config.BASE_RULE)
@@ -150,7 +151,7 @@ def replay_frame(
                 alert[rule] = hrow["MACDTrend"]
             # S/R levels exactly as a live run at `now` would have seen
             # them (time-gated: pre-market from 09:30, opening range from
-            # 10:00, day extremes incl. pre-market from 11:45).
+            # 10:00, regular-session day extremes from 13:00).
             try:
                 sr = build_levels(sub, ts.date(), now)
             except Exception:
@@ -160,11 +161,12 @@ def replay_frame(
                 # 2 nearest resistances / supports around the alert's close:
                 # nearR/nearS (nearest) and nearR2/nearS2 (second nearest),
                 # each with its signed %-distance.
-                near = nearest_levels(sr, row["close"], 2)
-                for tag, lvls in (("R", near["resistance"]), ("S", near["support"])):
-                    for rank, lvl in enumerate(lvls, start=1):   # NOT `i`: that is the bar position
+                near = nearest_named(sr, row["close"], 2)       # same logic as the Telegram message
+                for tag, key in (("R", "resistance"), ("S", "support")):
+                    for rank, (lbl, lvl) in enumerate(near[key], start=1):   # NOT `i`: that is the bar position
                         col = f"near{tag}" if rank == 1 else f"near{tag}{rank}"
                         alert[col] = lvl
+                        alert[f"{col}_lbl"] = lbl
                         alert[f"{col}_pct"] = distance_to_level(row["close"], lvl)
             for h in horizons:
                 f = forward(df, i, h)

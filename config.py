@@ -14,7 +14,7 @@ except ImportError:  # pragma: no cover
 # ---- Market / data ---------------------------------------------------------
 SYMBOL = "SPY"                           # single-symbol default used by data helpers
 SYMBOLS = ["SPY"]   
-LOOKBACK_DAYS = 5
+LOOKBACK_DAYS = 10                       # calendar days of 5m bars (>= 5 sessions for the 5DH/5DL fallback levels)
 BASE_RULE = "5min"                       # pandas rule matching BASE_TIMEFRAME
 EASTERN = ZoneInfo("America/New_York")   # zoneinfo: no .localize() pitfalls
 
@@ -90,23 +90,23 @@ STATE_KEY = "alpaca_alerts"              # row id: use another key per project/e
 LEVEL_ALERTS_ENABLED = True
 LEVEL_MAX_AGE_MIN = 10        # no saved state: only bars that closed within this many minutes
 LEVEL_CATCHUP_MIN = 30        # with saved state: also catch bars missed by skipped runs, up to this old
-LEVEL_REARM_MIN = 0           # 0 = each level alerts once per day per session; N = may alert again after N min
-LEVEL_MAX_ALERTS_PER_DAY = 12 # per symbol, all levels together
+LEVEL_REARM_MIN = 0           # 0 = each level alerts once per day; N = may alert again after N min
+LEVEL_MAX_ALERTS_PER_DAY = 6  # per symbol, all levels together
+
+# MACD alerts are NOT time-limited (they also fire after 16:00 ET). Level-touch
+# alerts only fire inside the sessions below (regular session, 09:30-16:00).
 
 # Sessions. A bar is judged by the session its START time falls in; sessions
 # that are disabled (or gaps between them) produce no level alerts.
-#   families : level names to watch in that session. Static levels only:
-#              PDH PDL PDC (previous day high/low/close), P R1 S1 (pivot),
-#              PMH PML (pre-market, from 09:30), ORH ORL (opening range, from 10:00),
-#              TDH TDL TDC (today's regular-session high/low/close, from 16:00).
+#   families : level names to watch in that session (static levels only):
+#              PDH PDL PDC (previous day high/low/close),
+#              PMH PML (pre-market, from 09:30), ORH ORL (opening range, from
+#              10:00, only once the 09:55 bar is in the data).
 #              DH/DL (running day high/low) are dynamic and not supported.
+#              Levels within 0.03% of each other count as one ("PDL+PDC").
 #   tol_pct  : a touch = the bar's price path comes within this % of the level.
 LEVEL_SESSIONS = [
     {"name": "regular", "start": dt_time(9, 30), "end": dt_time(16, 0), "enabled": True,
      "tol_pct": 0.03,
-     "families": ["PDH", "PDL", "PDC", "P", "R1", "S1", "PMH", "PML", "ORH", "ORL"]},
-    # Room to extend: set "enabled": True to also get after-hours alerts.
-    {"name": "after-hours", "start": dt_time(16, 0), "end": dt_time(20, 0), "enabled": False,
-     "tol_pct": 0.06,
-     "families": ["TDH", "TDL", "TDC", "PDH", "PDL", "PMH", "PML", "ORH", "ORL"]},
+     "families": ["PDH", "PDL", "PDC", "PMH", "PML", "ORH", "ORL"]},
 ]

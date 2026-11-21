@@ -11,20 +11,26 @@ Run with:
 closed by then, and no alert is sent and no state is written.
 
 Levels (levels.py) are attached to every alert, gated by the run time (ET):
-  * before 09:30 -> previous-day levels only (pre-market levels don't exist yet)
-  * from 10:00   -> opening range high/low (09:30-10:00) added
-  * from 11:45   -> day high/low incl. pre-market (04:00-16:00 so far) added
-Only the 2 nearest resistances and 2 nearest supports around the current
-price are displayed (console log and Telegram message).
+  * before 09:30 -> PDH PDL PDC only (pre-market levels don't exist yet)
+  * from 09:30   -> pre-market high/low (PMH/PML) added
+  * from 10:00   -> opening range high/low (ORH/ORL) added, but only once the
+                    09:55 bar is in the data (otherwise ignored for that run)
+  * from 13:00   -> regular-session day high/low (DH/DL, no pre-market) added
+The nearest resistances (R1, R2, ...) above and supports (S1, S2, ...) below
+the current price are shown, e.g.
+  R1 711.72 (ORL) · R2 714.96 (PMH) · R3 715.75 (PDL+PDC) ‖ S1 692.15 (PML) · S2 686.75 (DL)
+(2 per side before 10:00, 3 from 10:00). "[above all]" / "[below all]" is
+prefixed when price is outside every named level.
 
 Level-touch alerts (levelAlerts.py) use the 5m frame already fetched for the
 MACD analysis -- no extra data requests. When a closed bar's price path touches
-a level (PDH, PDL, PDC, P, R1, S1, PMH, PML, ORH, ORL; after-hours levels are
-available but disabled in config.LEVEL_SESSIONS) a line is added to the alert.
-Use --no-levels to switch them off for a run.
+a level (PDH PDL PDC PMH PML ORH ORL; near-identical levels count as one) a line
+is added to the alert. Use --no-levels to switch them off for a run.
 
-When several symbols alert in the SAME run, they are combined into ONE
-Telegram message (one send_chart_alert call), one block per symbol.
+Fewer messages: everything found in a run goes out as ONE Telegram message,
+with ONE block per symbol (MACD line, touch line, levels line). MACD alerts
+are not time-limited (they also fire after 16:00 ET); level-touch alerts
+cover the regular session only.
 """
 import argparse
 import logging
@@ -36,7 +42,7 @@ import config
 from alertManager import AlertManager
 from dataAnalyzer import AnalysisResult, SignalAnalyzer
 from levelAlerts import LevelAlertSettings, check_levels, format_events
-from levels import SupportResistance, build_levels, nearest_line
+from levels import OPENING_RANGE_END, REGULAR_END, SupportResistance, build_levels, levels_summary
 from stateStore import get_store
 
 log = logging.getLogger("main")
@@ -117,48 +123,46 @@ def levels_for(result: AnalysisResult, now: pd.Timestamp) -> SupportResistance |
     """S/R levels for the session `now` falls in, built from the 5m frame.
 
     Time gates (levels.py): pre-market levels only from 09:30 ET, opening
-    range (09:30-10:00) only from 10:00, day extremes incl. pre-market only
-    from 11:45. Returns None (and logs) if levels can't be built -- the
-    alert still goes out, just without the levels block.
+    range (09:30-10:00) only from 10:00 and once the 09:55 bar is present,
+    regular-session day extremes only from 13:00. Returns None (and logs) if
+    levels can't be built -- the alert still goes out, just without levels.
     """
     base = result.frames.get(config.BASE_RULE)
     if base is None or base.empty:
         return None
     try:
-        return build_levels(base, now.date(), now)
+        sr = build_levels(base, now.date(), now)
     except Exception as e:
         log.warning("Levels unavailable for %s: %s", result.symbol, e)
         return None
+    if sr.opening_range is None and OPENING_RANGE_END <= now.time() < REGULAR_END:
+        log.info("%s: opening range not complete yet (09:55 bar missing); ORH/ORL ignored this run",
+                 result.symbol)
+    return sr
 
 
-def build_message(result: AnalysisResult, sr: SupportResistance | None = None) -> str:
+def levels_text(sr: SupportResistance, price: float) -> str:
+    """'R1 .. · R2 .. ‖ S1 .. · S2 ..' for the Telegram message; '' if empty.
+    Prefixed '[above all] ' / '[below all] ' when price is beyond every level."""
+    info = levels_summary(sr, price)
+    if info["text"] == "-":
+        return ""
+    tag = "[above all] " if info["above_all"] else "[below all] " if info["below_all"] else ""
+    return tag + info["text"]
+
+
+def build_message(result: AnalysisResult) -> str:
+    """One line: 'SPY 5min MACD Bullish (11:40) close 750.44'."""
     row = result.signal_row
     ts = pd.Timestamp(row.name)
     base = next(iter(result.frames))
-    parts = []
-    if len(result.ema_cols) == 2:
-        fast_col, slow_col = result.ema_cols
-        fast, slow = row[fast_col], row[slow_col]
-        parts.append(f"{fast_col.replace('ema_', 'EMA')} {fast} {'>' if fast > slow else '<'} "
-                     f"{slow_col.replace('ema_', 'EMA')} {slow}")
-    parts += [f"{rule} {r['MACDTrend']}" for rule, r in result.htf_rows.items()]
-    msg = (
-        f"{result.symbol} {base} MACD turned {LABEL[row['MACDTrend']]} ({ts:%H:%M}), "
-        f"close is {row['close']}"
-        #f"close is {row['close']}, {', '.join(parts)}"
-    )
-    if sr is not None:
-        asof = f" ({pd.Timestamp(sr.asof):%H:%M})" if sr.asof is not None else ""
-        msg += f"\nLevels{asof}: {nearest_line(sr, row['close'])}"
-    return msg
+    return f"{result.symbol} {base} MACD {LABEL[row['MACDTrend']]} ({ts:%H:%M}) close {row['close']}"
 
 
-def combine_messages(pending: list[tuple[str, str, str]]) -> str:
-    """ONE Telegram message for every alert found in this run: a short
-    header when there are several symbols, then one block per alert
-    (blank line between them)."""
-    body = "\n\n".join(m for _, _, m in pending)
-    return f"{len(pending)} ALERTS\n\n{body}" if len(pending) > 1 else body
+def combine_messages(blocks: list[str]) -> str:
+    """ONE Telegram message for the whole run: one block per symbol, blank
+    line between blocks, no header."""
+    return "\n\n".join(blocks)
 
 
 def default_analyzer() -> SignalAnalyzer:
@@ -190,8 +194,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
             failures += 1
             log.exception("Could not load alert state; continuing with an empty state "
                           "(already-sent alerts may repeat)")
-    pending = []        # MACD alerts: (symbol, key, message)
-    level_pending = []  # level-touch alerts: (symbol, "levels", message)
+    alerts = {}         # symbol -> {"key": MACD state key | None, "macd", "touch", "levels"}
     level_updates = {}  # symbol -> new level state, committed only once the run succeeded
     level_settings = LevelAlertSettings(enabled=config.LEVEL_ALERTS_ENABLED and not args.no_levels)
     now = args.end or now or pd.Timestamp.now(tz=config.EASTERN)   # `now` arg: test hook
@@ -206,63 +209,68 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
 
         print_tail(result, args.tail, args.tail_tf)
 
-        # Levels as of this run's time (time-gated, see levels.py). Only the
-        # 2 nearest resistances and 2 nearest supports around the current
-        # price are shown. Logged for every symbol, alert or not.
+        # Levels as of this run's time (time-gated, see levels.py), relative to
+        # the last closed bar's close. Logged for every symbol, alert or not.
         sr = levels_for(result, now)
+        levels_str = ""
         if sr is not None:
             base = result.frames[config.BASE_RULE]
             last_close = float(base["close"].iloc[-1])
-            log.info("%s (%.2f) Nearest R/S: %s", sym, last_close,
-                     nearest_line(sr, last_close))
+            levels_str = levels_text(sr, last_close)
+            log.info("%s (%.2f) %s", sym, last_close, levels_str or "no levels")
 
         # Level-touch alerts on the SAME 5m frame (no extra requests). A dry run
         # ignores saved state so you can always see what would alert.
+        touch_text = ""
         if level_settings.enabled and sr is not None:
             try:
                 lvl_state = None if args.dry_run else state.get("_levels", {}).get(sym)
                 events, level_updates[sym] = check_levels(
                     sym, result.frames[config.BASE_RULE], sr, now, lvl_state, level_settings)
+                touch_text = format_events(sym, events) if events else ""
             except Exception:
-                events = []
                 log.exception("Level check failed for %s", sym)
-            if events:
-                lvl_msg = format_events(sym, events)
-                log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", lvl_msg)
-                level_pending.append((sym, "levels", lvl_msg))
-            else:
+            if not touch_text:
                 log.info("No level touches for %s", sym)
 
+        # MACD alert (any time of day, including after 16:00 ET).
+        macd_key = macd_msg = None
         if not result.has_signal:
             log.info("No alert for %s: %s", sym, result.reason)
-            continue
+        else:
+            key = signal_key(result)
+            if not args.dry_run and state.get(sym) == key:
+                log.info("Already alerted for %s (%s)", sym, key)
+            else:
+                macd_key, macd_msg = key, build_message(result)
 
-        key = signal_key(result)
-        if not args.dry_run and state.get(sym) == key:
-            log.info("Already alerted for %s (%s)", sym, key)
-            continue
+        if macd_msg or touch_text:
+            alerts[sym] = {"key": macd_key, "macd": macd_msg, "touch": touch_text, "levels": levels_str}
 
-        msg = build_message(result, sr)
-        log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", msg)
-        pending.append((sym, key, msg))
+    # ONE block per symbol (MACD line, touch line, levels line), ONE Telegram
+    # message for the whole run.
+    blocks = []
+    for sym, a in alerts.items():
+        block = "\n".join(x for x in (a["macd"], a["touch"], a["levels"]) if x)
+        log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", block)
+        blocks.append(block)
 
-    # One Telegram message for ALL alerts (MACD + level touches, all symbols).
-    messages = pending + level_pending
     sent_ok = True
-    if messages and not args.dry_run:
+    if blocks and not args.dry_run:
         try:
-            AlertManager().send_chart_alert(combine_messages(messages))
+            AlertManager().send_chart_alert(combine_messages(blocks))
         except Exception:
             failures += 1
             sent_ok = False
             log.exception("Alert delivery failed; will retry on next run")
         else:
-            for sym, key, _ in pending:
-                state[sym] = key
+            for sym, a in alerts.items():
+                if a["key"]:
+                    state[sym] = a["key"]
 
     # Commit state only if delivery worked (or there was nothing to deliver),
     # so a failed send is retried on the next run.
-    if store is not None and sent_ok and (messages or level_updates):
+    if store is not None and sent_ok and (alerts or level_updates):
         if level_updates:
             state.setdefault("_levels", {}).update(level_updates)
         try:

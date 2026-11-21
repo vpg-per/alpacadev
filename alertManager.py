@@ -21,8 +21,26 @@ class AlertManager:
         self.chat_id = os.getenv("TELE_CHAT_ID")
 
     def send_chart_alert(self, s_message):
-        url = f"https://api.telegram.org/bot{self.token}/sendMessage?chat_id={self.chat_id}&text={s_message}"
-        return requests.get(url).json()
+        """Send a text message. Raises RuntimeError if it was not delivered, so
+        the caller can retry on the next run. The text is posted as form data
+        (URL-safe: '+', '&', '#', unicode are fine). The bot token is never put
+        in an error message."""
+        if not self.token or not self.chat_id:
+            raise RuntimeError("Missing TELE_TOKEN / TELE_CHAT_ID.")
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        data = {"chat_id": self.chat_id, "text": str(s_message)[:4096]}   # Telegram max 4096 chars
+        try:
+            resp = requests.post(url, data=data, timeout=20)
+        except requests.RequestException as e:
+            raise RuntimeError(f"Telegram request failed ({type(e).__name__})") from None
+        try:
+            result = resp.json()
+        except ValueError:
+            result = {}
+        if not resp.ok or not result.get("ok"):
+            raise RuntimeError(f"Telegram rejected the message (HTTP {resp.status_code}): "
+                               f"{result.get('description', 'no details')}")
+        return result
     
     def send_photo_alert(self, image_buffer: io.BytesIO,filename:     str = "sp.png", set_title = ""):
         image_buffer.seek(0)
