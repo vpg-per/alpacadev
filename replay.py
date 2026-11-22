@@ -22,7 +22,7 @@ and ignores spreads, slippage and commissions.
 S/R levels (levels.py) are computed for every alert with the SAME time gates
 a live run would have had at that moment (pre-market from 09:30, opening
 range from 10:00 once the 09:55 bar is present, regular-session day
-high/low from 13:00). The printed table shows the 2 nearest resistances and
+high/low from 10:30). The printed table shows the 2 nearest resistances and
 2 nearest supports around the alert's close, chosen exactly like the
 Telegram message (nearR/nearR2/nearS/nearS2); the --csv file also has their
 labels (*_lbl), %-distances (*_pct) and the full labeled set
@@ -151,7 +151,7 @@ def replay_frame(
                 alert[rule] = hrow["MACDTrend"]
             # S/R levels exactly as a live run at `now` would have seen
             # them (time-gated: pre-market from 09:30, opening range from
-            # 10:00, regular-session day extremes from 13:00).
+            # 10:00, regular-session day extremes from 10:30).
             try:
                 sr = build_levels(sub, ts.date(), now)
             except Exception:

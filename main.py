@@ -15,7 +15,7 @@ Levels (levels.py) are attached to every alert, gated by the run time (ET):
   * from 09:30   -> pre-market high/low (PMH/PML) added
   * from 10:00   -> opening range high/low (ORH/ORL) added, but only once the
                     09:55 bar is in the data (otherwise ignored for that run)
-  * from 13:00   -> regular-session day high/low (DH/DL, no pre-market) added
+  * from 10:30   -> regular-session day high/low (DH/DL, no pre-market) added
 The nearest resistances (R1, R2, ...) above and supports (S1, S2, ...) below
 the current price are shown, e.g.
   R1 711.72 (ORL) · R2 714.96 (PMH) · R3 715.75 (PDL+PDC) ‖ S1 692.15 (PML) · S2 686.75 (DL)
@@ -124,7 +124,7 @@ def levels_for(result: AnalysisResult, now: pd.Timestamp) -> SupportResistance |
 
     Time gates (levels.py): pre-market levels only from 09:30 ET, opening
     range (09:30-10:00) only from 10:00 and once the 09:55 bar is present,
-    regular-session day extremes only from 13:00. Returns None (and logs) if
+    regular-session day extremes only from 10:30. Returns None (and logs) if
     levels can't be built -- the alert still goes out, just without levels.
     """
     base = result.frames.get(config.BASE_RULE)

@@ -11,7 +11,7 @@ Level families:
     -- ONLY once the range is complete: run at/after 10:00 AND the 09:55 bar
        is present in the data. Otherwise they are ignored for that run.
   * day high/low of the REGULAR session so far (DH/DL, 09:30-16:00 ET,
-    pre-market NOT included) -- ONLY for runs at/after 13:00
+    pre-market NOT included) -- ONLY for runs at/after 10:30
 
 Pure functions on a 5-min OHLCV frame (no network, no config, no state).
 
@@ -49,7 +49,7 @@ PREMARKET_END = dt_time(9, 30)
 PREMARKET_READY = dt_time(9, 30)       # pre-market levels ignored before the open
 OPENING_RANGE_END = dt_time(10, 0)     # 09:30-10:00 range complete at 10:00
 OPENING_RANGE_LAST_BAR = dt_time(9, 55)  # the 09:55 bar must be in the data
-DAY_EXTREMES_READY = dt_time(13, 0)   # regular-session day high/low from 13:00
+DAY_EXTREMES_READY = dt_time(10, 30)  # regular-session day high/low from 10:30
 
 # Nearest-level display (nearest_named / levels_summary)
 NEAR_BEFORE_OR = 2        # levels per side before the opening range is complete (< 10:00)
@@ -98,7 +98,7 @@ class SupportResistance:
                 reference close.
     The previous close is context, not a directional candidate.
     Families not yet available at `now` (pre-market before 09:30, opening
-    range before 10:00, day extremes before 13:00) are None.
+    range before 10:00, day extremes before 10:30) are None.
     """
     day: dt_date
     asof: pd.Timestamp | None
@@ -201,7 +201,7 @@ def build_levels(df: pd.DataFrame, day: dt_date,
     `now=None` means "end of day": every family is included. Time gates:
     pre-market levels only at/after 09:30, opening range only at/after
     10:00 with the 09:55 bar present, day extremes (regular session only)
-    at/after 13:00.
+    at/after 10:30.
     """
     df = df.sort_index()
     now_ts = pd.Timestamp(now) if now is not None else None
