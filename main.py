@@ -144,7 +144,7 @@ def levels_for(result: AnalysisResult, now: pd.Timestamp) -> SupportResistance |
 def levels_text(sr: SupportResistance, price: float) -> str:
     """'R1 .. · R2 .. ‖ S1 .. · S2 ..' for the Telegram message; '' if empty.
     Prefixed '[above all] ' / '[below all] ' when price is beyond every level."""
-    info = levels_summary(sr, price)
+    info = levels_summary(sr, price,2)
     if info["text"] == "-":
         return ""
     tag = "[above all] " if info["above_all"] else "[below all] " if info["below_all"] else ""
@@ -212,12 +212,6 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
         # Levels as of this run's time (time-gated, see levels.py), relative to
         # the last closed bar's close. Logged for every symbol, alert or not.
         sr = levels_for(result, now)
-        levels_str = ""
-        if sr is not None:
-            base = result.frames[config.BASE_RULE]
-            last_close = float(base["close"].iloc[-1])
-            levels_str = levels_text(sr, last_close)
-            log.info("%s (%.2f) %s", sym, last_close, levels_str or "no levels")
 
         # Level-touch alerts on the SAME 5m frame (no extra requests). A dry run
         # ignores saved state so you can always see what would alert.
@@ -243,6 +237,13 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
                 log.info("Already alerted for %s (%s)", sym, key)
             else:
                 macd_key, macd_msg = key, build_message(result)
+
+        levels_str = ""
+        if macd_msg is not None and sr is not None:
+            base = result.frames[config.BASE_RULE]
+            last_close = float(base["close"].iloc[-1])
+            levels_str = levels_text(sr, last_close)
+            log.info("%s (%.2f) %s", sym, last_close, levels_str or "no levels")
 
         if macd_msg or touch_text:
             alerts[sym] = {"key": macd_key, "macd": macd_msg, "touch": touch_text, "levels": levels_str}
