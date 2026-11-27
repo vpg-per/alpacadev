@@ -106,7 +106,7 @@ LEVEL_MAX_ALERTS_PER_DAY = 6  # per symbol, all levels together
 #              Levels within 0.03% of each other count as one ("PDL+PDC").
 #   tol_pct  : a touch = the bar's price path comes within this % of the level.
 LEVEL_SESSIONS = [
-    {"name": "regular", "start": dt_time(9, 30), "end": dt_time(16, 0), "enabled": True,
+    {"name": "regular", "start": dt_time(10, 00), "end": dt_time(16, 0), "enabled": True,
      "tol_pct": 0.03,
      "families": ["PDH", "PDL", "PDC", "PMH", "PML", "ORH", "ORL"]},
 ]
