@@ -9,6 +9,13 @@ Examples:
     python replay.py SPY --days 3 --compare                # current vs strict vs looser rule sets
     python replay.py SPY --days 5 --window 09:30-15:30     # only flips on bars starting 09:30-15:30 ET
     python replay.py SPY --days 5 --csv alerts.csv         # also save every alert to CSV
+    python replay.py SPY --days 5 --indicators rsi         # RSI instead of MACD
+    python replay.py SPY --days 5 --indicators macd,rsi    # both, reported separately
+
+Indicators (--indicators, default config.SIGNAL_INDICATORS): each one is replayed
+by its own analyzer, so MACD and RSI statistics are never mixed. With the default
+["macd"] the rule-set names and the report are unchanged; otherwise each rule
+set gets an " [macd]" / " [rsi]" suffix and the CSV has an `indicator` column.
 
 How it works (no look-ahead): for every 5m bar in the replay days it hands
 the analyzer ONLY the data a live run would have had at that moment (the last
@@ -43,6 +50,7 @@ import pandas as pd
 
 import config
 from dataAnalyzer import AnalyzerSettings, SignalAnalyzer
+from indicators import TREND_COLUMNS
 from levels import build_levels, distance_to_level, nearest_named
 
 log = logging.getLogger("replay")
@@ -52,15 +60,28 @@ BASE_STEP = pd.Timedelta(config.BASE_RULE)
 # --------------------------------------------------------------------------
 # Rule-set variants (--compare)
 # --------------------------------------------------------------------------
-def make_variants(compare: bool) -> dict[str, SignalAnalyzer]:
-    variants = {"current": SignalAnalyzer(AnalyzerSettings())}
-    if compare:
-        strict = {"Up": ("Up",), "Down": ("Down",)}
-        variants["strict"] = SignalAnalyzer(AnalyzerSettings(htf_confirm=strict))
-        variants["5m flip + EMA only"] = SignalAnalyzer(AnalyzerSettings(confirm_rules=[]))
-        variants["raw 5m MACD flips"] = SignalAnalyzer(
-            AnalyzerSettings(confirm_rules=[], ema_filter=False)
-        )
+def make_variants(compare: bool, indicators: list[str] | None = None) -> dict[str, SignalAnalyzer]:
+    """One analyzer per (rule set, indicator). Each analyzer checks exactly ONE
+    indicator so its statistics are never mixed with another's. With the
+    default ["macd"] the names are the original ones ("current", "strict", ...);
+    otherwise each name gets an " [macd]" / " [rsi]" suffix."""
+    indicators = list(dict.fromkeys(indicators or getattr(config, "SIGNAL_INDICATORS", ["macd"])))
+    bad = [i for i in indicators if i not in TREND_COLUMNS]
+    if bad:
+        raise ValueError(f"unknown indicators {bad}; available: {sorted(TREND_COLUMNS)}")
+    suffix_on = indicators != ["macd"]
+
+    strict = {"Up": ("Up",), "Down": ("Down",)}
+    variants = {}
+    for ind in indicators:
+        sets = {"current": {}}
+        if compare:
+            sets["strict"] = {"htf_confirm": strict}
+            sets["5m flip + EMA only"] = {"confirm_rules": []}
+            sets[f"raw 5m {ind.upper()} flips"] = {"confirm_rules": [], "ema_filter": False}
+        for name, kw in sets.items():
+            key = f"{name} [{ind}]" if suffix_on else name
+            variants[key] = SignalAnalyzer(AnalyzerSettings(indicators=[ind], **kw))
     return variants
 
 
@@ -114,7 +135,16 @@ def replay_frame(
         if ts.date() in replay_dates and (window is None or window[0] <= ts.time() <= window[1])
     ]
 
-    rec = {n: {"alerts": [], "evaluated": 0, "flips": 0, "reasons": Counter()} for n in analyzers}
+    # Each variant's analyzer checks exactly one indicator: (name, LABEL, trend column).
+    meta = {}
+    for n, an in analyzers.items():
+        inds = an.settings.indicators
+        if len(inds) != 1:
+            raise ValueError(f"replay variant '{n}' must check exactly one indicator, got {inds}")
+        meta[n] = (inds[0], inds[0].upper(), TREND_COLUMNS[inds[0]][0])
+
+    rec = {n: {"alerts": [], "evaluated": 0, "flips": 0, "reasons": Counter(),
+               "indicator": meta[n][0]} for n in analyzers}
     baseline = {h: [] for h in horizons}
     for i in positions:
         for h in horizons:
@@ -127,10 +157,11 @@ def replay_frame(
         now = ts + BASE_STEP + pd.Timedelta(minutes=delay_min)
         sub = df.loc[ts - lookback: ts]
         for name, an in analyzers.items():
+            ind, label, trend_col = meta[name]
             r = an.analyze_frame(symbol, sub, now)
             rr = rec[name]
             rr["evaluated"] += 1
-            if r.reason.startswith("no ") and "MACD flip" in r.reason:
+            if r.reason.startswith("no ") and f"{label} flip" in r.reason:
                 continue
             if r.reason.startswith("insufficient"):
                 rr["reasons"][r.reason.split(" (")[0]] += 1
@@ -142,13 +173,13 @@ def replay_frame(
 
             row = r.signal_row
             alert = {
-                "symbol": symbol, "variant": name, "time": ts, "date": ts.date(),
+                "symbol": symbol, "variant": name, "indicator": ind, "time": ts, "date": ts.date(),
                 "direction": "Bullish" if r.direction == "Up" else "Bearish",
                 "close": row["close"],
                 r.ema_cols[0]: row[r.ema_cols[0]], r.ema_cols[1]: row[r.ema_cols[1]],
             }
             for rule, hrow in r.htf_rows.items():
-                alert[rule] = hrow["MACDTrend"]
+                alert[rule] = hrow[trend_col]
             # S/R levels exactly as a live run at `now` would have seen
             # them (time-gated: pre-market from 09:30, opening range from
             # 10:00, regular-session day extremes from 10:30).
@@ -196,7 +227,7 @@ def print_report(symbol: str, result: dict, dates: list, horizons, show_alerts: 
         alerts = pd.DataFrame(rr["alerts"])
         n = len(alerts)
         print(f"\n{'=' * 78}\n{symbol} | rule set: {name} | {span}\n{'=' * 78}")
-        print(f"bars evaluated: {rr['evaluated']}   MACD flips seen: {rr['flips']}   "
+        print(f"bars evaluated: {rr['evaluated']}   {rr['indicator'].upper()} flips seen: {rr['flips']}   "
               f"ALERTS: {n}   (avg {n / len(dates):.1f}/day)")
         if rr["reasons"]:
             print("flips rejected because of:")
@@ -263,6 +294,9 @@ def parse_args(argv=None):
     p.add_argument("symbols", nargs="*", help="Symbols, space and/or comma separated (default: config.SYMBOLS)")
     p.add_argument("--date", default=None, help="Last replay day, YYYY-MM-DD ET (default: today)")
     p.add_argument("--days", type=int, default=1, help="Number of trading days to replay (default 1)")
+    p.add_argument("--indicators", default=None, metavar="LIST",
+                   help="Indicators to replay, e.g. macd, rsi or macd,rsi "
+                        "(default: config.SIGNAL_INDICATORS)")
     p.add_argument("--compare", action="store_true",
                    help="Also run strict / EMA-only / raw-flip rule sets for comparison")
     p.add_argument("--window", type=parse_window, default=None, metavar="HH:MM-HH:MM",
@@ -279,6 +313,11 @@ def parse_args(argv=None):
         syms += [s.strip().upper() for s in tok.split(",") if s.strip()]
     args.symbols = list(dict.fromkeys(syms)) or list(config.SYMBOLS)
     args.horizons = tuple(int(x) for x in args.horizons.split(",") if x.strip())
+    if args.indicators is not None:
+        args.indicators = [x.strip().lower() for x in args.indicators.split(",") if x.strip()]
+        bad = [x for x in args.indicators if x not in TREND_COLUMNS]
+        if bad or not args.indicators:
+            p.error(f"--indicators: unknown {bad or 'empty list'}; available: {sorted(TREND_COLUMNS)}")
     args.date = (pd.Timestamp(args.date).date() if args.date
                  else datetime.now(config.EASTERN).date())
     return args
@@ -287,7 +326,7 @@ def parse_args(argv=None):
 def main(argv=None, client=None, loader=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = parse_args(argv)
-    analyzers = make_variants(args.compare)
+    analyzers = make_variants(args.compare, args.indicators)
 
     if loader is None:
         from alaDataManager import get_client

@@ -4,6 +4,12 @@ can then be enabled via config.EXTRA_INDICATORS or apply_indicators().
 
 Conventions: each function takes a frame with open/high/low/close[/volume],
 returns a copy with new columns appended.
+
+Trend indicators (MACD, RSI) additionally declare which two columns carry
+their Up/Down/Neutral label and its change (+1/0/-1), via
+register_indicator(name, trend_col=..., cross_col=...). Those declarations
+live in TREND_COLUMNS, and the analyzer (dataAnalyzer.py) can use any
+indicator listed there as an alert signal -- see config.SIGNAL_INDICATORS.
 """
 from __future__ import annotations
 
@@ -13,13 +19,22 @@ import numpy as np
 import pandas as pd
 
 INDICATORS: dict[str, Callable[..., pd.DataFrame]] = {}
+TREND_COLUMNS: dict[str, tuple[str, str]] = {}   # name -> (trend_col, cross_col)
 
 _RANK = {"Down": -1, "Neutral": 0, "Up": 1}
 
 
-def register_indicator(name: str):
+def register_indicator(name: str, trend_col: str | None = None, cross_col: str | None = None):
+    """Register `fn` under `name`. Pass trend_col/cross_col (both) when the
+    indicator produces an Up/Down/Neutral label column plus its change column,
+    which makes it usable as an alert signal."""
+    if bool(trend_col) != bool(cross_col):
+        raise ValueError("trend_col and cross_col must be given together")
+
     def deco(fn):
         INDICATORS[name] = fn
+        if trend_col:
+            TREND_COLUMNS[name] = (trend_col, cross_col)
         return fn
     return deco
 
@@ -45,7 +60,7 @@ def trend_cross(trend: pd.Series) -> pd.Series:
     ).astype("int8")
 
 
-@register_indicator("macd")
+@register_indicator("macd", trend_col="MACDTrend", cross_col="macdtrend_cross")
 def add_macd(
     df: pd.DataFrame,
     fast: int = 12,
@@ -103,4 +118,41 @@ def add_vwap(df: pd.DataFrame, session_start_hour: int = 4) -> pd.DataFrame:
     cum_pv = (typical * vol).groupby(session).cumsum()
     cum_v = vol.groupby(session).cumsum()
     out["vwap"] = (cum_pv / cum_v.replace(0, np.nan)).round(2)
+    return out
+
+
+@register_indicator("rsi", trend_col="RSITrend", cross_col="rsitrend_cross")
+def add_rsi(
+    df: pd.DataFrame,
+    period: int = 14,
+    signal: int = 9,
+    midline: float = 50.0,
+    price_col: str = "close",
+    keep_lines: bool = False,
+) -> pd.DataFrame:
+    """Adds RSITrend (Up / Down / Neutral) and rsitrend_cross (-1/0/1), the
+    same pattern as add_macd. RSI is Wilder's (smoothing alpha = 1/period).
+    Up = RSI above its signal line (EMA of RSI, `signal` bars) AND above
+    `midline`; Down = below both; else Neutral. The first `period` bars have
+    no RSI yet and are labelled Neutral.
+    keep_lines=True also keeps rsi and rsignal."""
+    out = df.copy()
+    px = out[price_col].astype("float64")
+    delta = px.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    rsi_line = 100 - 100 / (1 + gain / loss)          # loss == 0 -> 100
+    rsi_line = rsi_line.mask((gain == 0) & (loss == 0), 50.0)   # perfectly flat -> 50
+    sig_line = rsi_line.ewm(span=signal, adjust=False).mean()
+
+    up = (rsi_line > sig_line) & (rsi_line > midline)
+    down = (rsi_line < sig_line) & (rsi_line < midline)
+    out["RSITrend"] = pd.Series(
+        np.select([up, down], ["Up", "Down"], default="Neutral"), index=out.index
+    )
+    out["rsitrend_cross"] = trend_cross(out["RSITrend"])
+
+    if keep_lines:
+        out["rsi"] = rsi_line.round(2)
+        out["rsignal"] = sig_line.round(2)
     return out

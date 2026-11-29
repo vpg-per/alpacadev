@@ -50,6 +50,24 @@ TIMEFRAMES = ["15min", "30min"]
 CONFIRM_RULES = ["15min", "30min"]
 
 MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
+
+# Indicators that generate alerts. Each one listed is computed and checked on
+# its own (flip on the signal timeframe, EMA filter, confirmation timeframes),
+# and each can produce its own alert line. An indicator that is NOT listed is
+# neither computed nor checked.
+#   ["macd"]           -> MACD only (the original behaviour)
+#   ["rsi"]            -> RSI only: no MACD columns at all
+#   ["macd", "rsi"]    -> both, independently
+# Available names: the trend indicators registered in indicators.TREND_COLUMNS.
+SIGNAL_INDICATORS = ["macd"]
+
+# Parameters per indicator (keyword arguments of the indicator function).
+# MACD takes its parameters from MACD_FAST / MACD_SLOW / MACD_SIGNAL above.
+# RSI trend: Up = RSI above its signal line (EMA of RSI) AND above `midline`;
+# Down = below both; else Neutral.
+INDICATOR_PARAMS = {
+    "rsi": {"period": 14, "signal": 9, "midline": 50.0},
+}
 MIN_BARS = 60                            # 5m bars needed before trusting signals
 MAX_SIGNAL_AGE_MIN = 10                  # ignore flips older than this
 

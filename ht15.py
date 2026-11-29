@@ -6,11 +6,14 @@
     python ht15.py SPY QQQ ES=F NQ=F              # stocks (Alpaca) + futures (Yahoo)
     python ht15.py SPY --end "2026-11-13 11:45"   # replay as of a past time (implies --dry-run)
 
-Rules (same engine as main.py, with 15min as the signal timeframe):
-  Bullish: 15m MACD changed from Down/Neutral to Up, AND 15m EMA9 > EMA21,
-           AND 30m MACD is Up or Neutral.
-  Bearish: 15m MACD changed from Up/Neutral to Down, AND 15m EMA9 < EMA21,
-           AND 30m MACD is Down or Neutral.
+Rules (same engine as main.py, with 15min as the signal timeframe), for each
+indicator X in SIGNAL_INDICATORS ("macd", "rsi"), checked independently:
+  Bullish: 15m X trend changed from Down/Neutral to Up, AND 15m EMA9 > EMA21,
+           AND 30m X trend is Up or Neutral.
+  Bearish: 15m X trend changed from Up/Neutral to Down, AND 15m EMA9 < EMA21,
+           AND 30m X trend is Down or Neutral.
+An indicator that is not listed is not computed or checked. If two fire on the
+same bar, the message has one line for each.
 The flip bar must have closed within MAX_SIGNAL_AGE_MIN minutes.
 
 Symbols: anything ending in "=F" (Yahoo futures format: ES=F, NQ=F, GC=F, CL=F,
@@ -38,6 +41,8 @@ log = logging.getLogger("ht15")
 SIGNAL_RULE = "15min"
 CONFIRM_RULE = "30min"
 MAX_SIGNAL_AGE_MIN = 20      # tune after observing the logged ages
+SIGNAL_INDICATORS = ["rsi"]  # ["rsi"] or ["macd", "rsi"]; independent of config.SIGNAL_INDICATORS
+
 
 def is_futures(sym: str) -> bool:
     """Yahoo futures symbols end in '=F' (ES=F, NQ=F, GC=F, ...)."""
@@ -78,6 +83,7 @@ def default_analyzer15() -> SignalAnalyzer:
         timeframes=[CONFIRM_RULE],
         confirm_rules=[CONFIRM_RULE],
         max_signal_age_min=MAX_SIGNAL_AGE_MIN,
+        indicators=SIGNAL_INDICATORS,
     )
     client_box = []          # lazy: futures-only runs don't need Alpaca keys
 
@@ -91,13 +97,11 @@ def default_analyzer15() -> SignalAnalyzer:
     return SignalAnalyzer(settings, fetcher=fetcher)
 
 
-def build_message15(result, now: pd.Timestamp) -> str:
-    """'SPY 15min MACD Bullish (11:30) close 750.44'"""
-    row = result.signal_row
-    ts = pd.Timestamp(row.name)
-    age = (now - (ts + pd.Timedelta(SIGNAL_RULE))).total_seconds() / 60   # minutes since bar closed
-    return (f"{result.symbol} {SIGNAL_RULE} MACD {LABEL[row['MACDTrend']]} "
-            f"({ts:%H:%M}) close {row['close']}")
+def build_message15(result, sig) -> str:
+    """'SPY 15min MACD Bullish (11:30) close 750.44' (or RSI ...), one per signal."""
+    ts = pd.Timestamp(sig.row.name)
+    return (f"{result.symbol} {SIGNAL_RULE} {sig.indicator.upper()} {LABEL[sig.direction]} "
+            f"({ts:%H:%M}) close {sig.row['close']}")
 
 
 def main(argv=None, analyzer: SignalAnalyzer | None = None) -> int:
@@ -108,7 +112,6 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None) -> int:
         log.info("DEBUG as-of %s -- dry run: no alerts", f"{args.end:%Y-%m-%d %H:%M %Z}")
 
     analyzer = analyzer or default_analyzer15()
-    now = args.end or pd.Timestamp.now(tz=config.EASTERN)
     failures, blocks = 0, []
 
     for sym in args.symbols:
@@ -124,9 +127,10 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None) -> int:
         if not result.has_signal:
             log.info("No alert for %s: %s", sym, result.reason)
             continue
-        msg = build_message15(result, now)
-        log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", msg)
-        blocks.append(msg)
+        for sig in result.signals:                # one line per indicator that fired
+            msg = build_message15(result, sig)
+            log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", msg)
+            blocks.append(msg)
 
     # ONE Telegram message for the whole run (not sent in a dry run).
     if blocks and not args.dry_run:

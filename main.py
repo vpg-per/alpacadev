@@ -1,7 +1,7 @@
 """
 Run with:
     python main.py                          # watchlist from config.SYMBOLS, live
-    python main.py SPY GL IWM               # explicit symbols (space and/or comma separated)
+    python main.py SPY GLD IWM               # explicit symbols (space and/or comma separated)
     python main.py SPY --tail 25            # also print last 25 candles per timeframe
     python main.py SPY --end "2026-11-13 11:45"      # debug: data as of 11/13 11:45 AM ET
     python main.py SPY --end "11/13/2026 11:45 AM"   # same, US format
@@ -27,6 +27,11 @@ MACD analysis -- no extra data requests. When a closed bar's price path touches
 a level (PDH PDL PDC PMH PML ORH ORL; near-identical levels count as one) a line
 is added to the alert. Use --no-levels to switch them off for a run.
 
+Which indicators raise alerts is config.SIGNAL_INDICATORS (["macd"], ["rsi"] or
+both). Each indicator is checked independently and gets its own alert line
+(e.g. "SPY 5min RSI Bullish (11:40) close 750.44") and its own de-duplication
+key (MACD keeps the plain symbol key; others use "SYM:rsi").
+
 Fewer messages: everything found in a run goes out as ONE Telegram message,
 with ONE block per symbol (MACD line, touch line, levels line). MACD alerts
 are not time-limited (they also fire after 16:00 ET); level-touch alerts
@@ -40,7 +45,7 @@ import pandas as pd
 
 import config
 from alertManager import AlertManager
-from dataAnalyzer import AnalysisResult, SignalAnalyzer
+from dataAnalyzer import AnalysisResult, Signal, SignalAnalyzer
 from levelAlerts import LevelAlertSettings, check_levels, format_events
 from levels import OPENING_RANGE_END, REGULAR_END, SupportResistance, build_levels, levels_summary
 from stateStore import get_store
@@ -50,7 +55,7 @@ LABEL = {"Up": "Bullish", "Down": "Bearish"}
 
 
 def parse_symbols(tokens) -> list[str]:
-    """['SPY,GL', 'iwm', 'SPY'] -> ['SPY', 'GL', 'IWM'] (upper-cased, de-duplicated, order kept)."""
+    """['SPY,GLD', 'iwm', 'SPY'] -> ['SPY', 'GLD', 'IWM'] (upper-cased, de-duplicated, order kept)."""
     symbols = []
     for token in tokens or []:
         for sym in token.split(","):
@@ -114,9 +119,15 @@ def print_tail(result: AnalysisResult, n: int, rules: list[str] | None = None) -
 # ---- alert de-duplication (one alert per symbol/bar/direction) -------------
 # State is kept by stateStore.py (Postgres when DATABASE_URL is set, else a local file).
 
-def signal_key(result: AnalysisResult) -> str:
-    row = result.signal_row
-    return f"{pd.Timestamp(row.name).isoformat()}|{row['MACDTrend']}"
+def state_key(symbol: str, indicator: str) -> str:
+    """Key of the de-duplication entry. MACD keeps the plain symbol (so state
+    saved before RSI existed still works); other indicators get "SYM:name"."""
+    return symbol if indicator == "macd" else f"{symbol}:{indicator}"
+
+
+def signal_key(result: AnalysisResult, sig: Signal | None = None) -> str:
+    sig = sig or result.signals[0]
+    return f"{pd.Timestamp(sig.row.name).isoformat()}|{sig.direction}"
 
 
 def levels_for(result: AnalysisResult, now: pd.Timestamp) -> SupportResistance | None:
@@ -151,12 +162,13 @@ def levels_text(sr: SupportResistance, price: float) -> str:
     return tag + info["text"]
 
 
-def build_message(result: AnalysisResult) -> str:
-    """One line: 'SPY 5min MACD Bullish (11:40) close 750.44'."""
-    row = result.signal_row
-    ts = pd.Timestamp(row.name)
+def build_message(result: AnalysisResult, sig: Signal | None = None) -> str:
+    """One line: 'SPY 5min MACD Bullish (11:40) close 750.44' (or RSI ...)."""
+    sig = sig or result.signals[0]
+    ts = pd.Timestamp(sig.row.name)
     base = next(iter(result.frames))
-    return f"{result.symbol} {base} MACD {LABEL[row['MACDTrend']]} ({ts:%H:%M}) close {row['close']}"
+    return (f"{result.symbol} {base} {sig.indicator.upper()} {LABEL[sig.direction]} "
+            f"({ts:%H:%M}) close {sig.row['close']}")
 
 
 def combine_messages(blocks: list[str]) -> str:
@@ -194,7 +206,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
             failures += 1
             log.exception("Could not load alert state; continuing with an empty state "
                           "(already-sent alerts may repeat)")
-    alerts = {}         # symbol -> {"key": MACD state key | None, "macd", "touch", "levels"}
+    alerts = {}         # symbol -> {"keys": {state key: bar key}, "signals": [lines], "touch", "levels"}
     level_updates = {}  # symbol -> new level state, committed only once the run succeeded
     level_settings = LevelAlertSettings(enabled=config.LEVEL_ALERTS_ENABLED and not args.no_levels)
     now = args.end or now or pd.Timestamp.now(tz=config.EASTERN)   # `now` arg: test hook
@@ -227,32 +239,35 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
             if not touch_text:
                 log.info("No level touches for %s", sym)
 
-        # MACD alert (any time of day, including after 16:00 ET).
-        macd_key = macd_msg = None
+        # Indicator alerts (any time of day, including after 16:00 ET): one line
+        # per indicator that fired, de-duplicated per symbol AND indicator.
+        sig_keys, sig_msgs = {}, []
         if not result.has_signal:
             log.info("No alert for %s: %s", sym, result.reason)
         else:
-            key = signal_key(result)
-            if not args.dry_run and state.get(sym) == key:
-                log.info("Already alerted for %s (%s)", sym, key)
-            else:
-                macd_key, macd_msg = key, build_message(result)
+            for sig in result.signals:
+                key, skey = signal_key(result, sig), state_key(sym, sig.indicator)
+                if not args.dry_run and state.get(skey) == key:
+                    log.info("Already alerted for %s %s (%s)", sym, sig.indicator, key)
+                else:
+                    sig_keys[skey] = key
+                    sig_msgs.append(build_message(result, sig))
 
         levels_str = ""
-        if macd_msg is not None and sr is not None:
+        if sig_msgs and sr is not None:
             base = result.frames[config.BASE_RULE]
             last_close = float(base["close"].iloc[-1])
             levels_str = levels_text(sr, last_close)
             log.info("%s (%.2f) %s", sym, last_close, levels_str or "no levels")
 
-        if macd_msg or touch_text:
-            alerts[sym] = {"key": macd_key, "macd": macd_msg, "touch": touch_text, "levels": levels_str}
+        if sig_msgs or touch_text:
+            alerts[sym] = {"keys": sig_keys, "signals": sig_msgs, "touch": touch_text, "levels": levels_str}
 
-    # ONE block per symbol (MACD line, touch line, levels line), ONE Telegram
-    # message for the whole run.
+    # ONE block per symbol (indicator lines, touch line, levels line), ONE
+    # Telegram message for the whole run.
     blocks = []
     for sym, a in alerts.items():
-        block = "\n".join(x for x in (a["macd"], a["touch"], a["levels"]) if x)
+        block = "\n".join(x for x in (*a["signals"], a["touch"], a["levels"]) if x)
         log.info("%s%s", "[dry-run, would alert] " if args.dry_run else "", block)
         blocks.append(block)
 
@@ -265,9 +280,8 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
             sent_ok = False
             log.exception("Alert delivery failed; will retry on next run")
         else:
-            for sym, a in alerts.items():
-                if a["key"]:
-                    state[sym] = a["key"]
+            for a in alerts.values():
+                state.update(a["keys"])
 
     # Commit state only if delivery worked (or there was nothing to deliver),
     # so a failed send is retried on the next run.
