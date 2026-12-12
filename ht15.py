@@ -41,7 +41,7 @@ log = logging.getLogger("ht15")
 SIGNAL_RULE = "15min"
 CONFIRM_RULE = "30min"
 MAX_SIGNAL_AGE_MIN = 20      # tune after observing the logged ages
-SIGNAL_INDICATORS = ["rsi"]  # ["rsi"] or ["macd", "rsi"]; independent of config.SIGNAL_INDICATORS
+SIGNAL_INDICATORS = ["macd"]  # ["rsi"] or ["macd", "rsi"]; independent of config.SIGNAL_INDICATORS
 
 
 def is_futures(sym: str) -> bool:
@@ -80,8 +80,8 @@ def default_analyzer15() -> SignalAnalyzer:
     from alaDataManager import fetch_stock_data, get_client
     settings = AnalyzerSettings(
         base_rule=SIGNAL_RULE,
-        timeframes=[CONFIRM_RULE],
-        confirm_rules=[CONFIRM_RULE],
+        timeframes=[],
+        confirm_rules=[],
         max_signal_age_min=MAX_SIGNAL_AGE_MIN,
         indicators=SIGNAL_INDICATORS,
     )
