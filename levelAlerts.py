@@ -15,6 +15,14 @@ What counts as a touch
   between two bars still counts. Each event also says whether price came
   "from below" or "from above" the level.
 
+What happens next (the reaction), judged on the bar CLOSE, margin = tol_pct
+  * BREAK         closes beyond the level, on the other side from where it came
+  * REJECTION     closes back on the side it came from
+  * UNDECIDED     closes within the margin; a later close decides BREAK/REJECTION
+  * RETEST HELD   after a BREAK, price returns to the level and closes on the new side
+  * FAILED BREAK  after a BREAK, price closes back on the old side
+Follow-ups are only watched for retest_bars bars.
+
 Which bars are examined (state-driven, no re-alerts)
   * saved state:  bars that closed after the saved cursor (missed runs are
                   caught up, capped at catchup_min minutes back)
@@ -90,6 +98,7 @@ class LevelAlertSettings:
     catchup_min: float = config.LEVEL_CATCHUP_MIN
     rearm_min: float = config.LEVEL_REARM_MIN
     max_alerts_per_day: int = config.LEVEL_MAX_ALERTS_PER_DAY
+    retest_bars: int = config.LEVEL_RETEST_BARS
     sessions: list = field(
         default_factory=lambda: [SessionRule.from_dict(d) for d in config.LEVEL_SESSIONS]
     )
@@ -112,7 +121,8 @@ class LevelEvent:
     high: float
     low: float
     close: float
-    approach: str         # "from below" / "from above" / "at the level"
+    approach: str         # "from below" / "from above": side price came from
+    outcome: str          # BREAK / REJECTION / UNDECIDED / RETEST HELD / FAILED BREAK
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +148,38 @@ def _blocked(last, bar_end: pd.Timestamp, rearm_min: float) -> bool:
     return rearm_min <= 0 or (bar_end - pd.Timestamp(last)) < pd.Timedelta(minutes=rearm_min)
 
 
+def _side(price: float, value: float, tol: float) -> str | None:
+    """"above" / "below" when price is clear of the level by more than tol, else None."""
+    if price > value + tol:
+        return "above"
+    if price < value - tol:
+        return "below"
+    return None
+
+
+def _came_from(df: pd.DataFrame, ts: pd.Timestamp, value: float, tol: float) -> str:
+    """Side of the last close before `ts` that was clear of the level."""
+    before = df.loc[df.index < ts, "close"]
+    clear = before[(before - value).abs() > tol]
+    ref = clear.iloc[-1] if not clear.empty else df.at[ts, "open"]
+    return "below" if ref <= value else "above"
+
+
+def _follow_up(watch: dict, bar: pd.Series, tol: float) -> str | None:
+    """Outcome this bar gives an open watch, or None if nothing happened yet."""
+    value, origin = watch["value"], watch["side"]
+    now_side = _side(bar["close"], value, tol)
+    if now_side is None:
+        return None
+    if watch["kind"] == "UNDECIDED":
+        return "REJECTION" if now_side == origin else "BREAK"
+    # watching a break: `origin` is the side price came from before breaking
+    if now_side == origin:
+        return "FAILED BREAK"
+    returned = bar["low"] <= value + tol if now_side == "above" else bar["high"] >= value - tol
+    return "RETEST HELD" if returned else None
+
+
 def check_levels(
     symbol: str,
     df: pd.DataFrame,
@@ -146,7 +188,7 @@ def check_levels(
     state: dict | None = None,
     settings: LevelAlertSettings | None = None,
 ) -> tuple[list[LevelEvent], dict]:
-    """Return (new touch events, updated state). `df` = closed 5m bars
+    """Return (new level events, updated state). `df` = closed 5m bars
     (open/high/low/close, US/Eastern index); `sr` = levels.build_levels(...)
     as of `now`. The input state is never mutated."""
     s = settings or LevelAlertSettings()
@@ -160,6 +202,7 @@ def check_levels(
         st = {"day": day, "touched": {}, "count": 0, "cursor": st.get("cursor")}
     st.setdefault("touched", {})
     st.setdefault("count", 0)
+    st.setdefault("watch", {})                     # open follow-ups: {"PDH|regular": {...}}
 
     closed = df.loc[(df.index + step) <= now]
     if closed.empty:
@@ -187,6 +230,34 @@ def check_levels(
         high = max(bar["high"], pc) if has_pc else bar["high"]
         ref = pc if has_pc else bar["open"]
         bar_end = ts + step
+        prices = (float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"]))
+
+        def emit(label, value, side, outcome):
+            if st["count"] >= s.max_alerts_per_day:
+                return
+            events.append(LevelEvent(symbol, label, value, rule.name, ts, *prices,
+                                     "from " + side, outcome))
+            st["count"] += 1
+
+        # 1) follow-ups on levels that alerted earlier
+        for key, w in list(st["watch"].items()):
+            label, session = key.split("|")
+            age = bar_end - pd.Timestamp(w["since"])
+            if session != rule.name or age <= pd.Timedelta(0):
+                continue
+            if age > s.retest_bars * step:
+                del st["watch"][key]
+                continue
+            outcome = _follow_up(w, bar, w["value"] * rule.tol_pct / 100.0)
+            if outcome is None:
+                continue
+            emit(label, w["value"], w["side"], outcome)
+            if outcome == "BREAK":                 # undecided -> broken: now wait for a retest
+                st["watch"][key] = {**w, "kind": "BREAK", "since": bar_end.isoformat()}
+            else:
+                del st["watch"][key]
+
+        # 2) first touches
 
         # Levels valid for this bar, near-coincident ones merged ("PDL+PDC").
         avail = [(n, levels[n][0]) for n in rule.families
@@ -199,17 +270,16 @@ def check_levels(
             keys = [f"{m}|{rule.name}" for m in label.split("+")]
             if any(_blocked(st["touched"].get(k), bar_end, s.rearm_min) for k in keys):
                 continue
-            if st["count"] >= s.max_alerts_per_day:
-                continue
-
-            approach = ("from below" if ref < value - tol
-                        else "from above" if ref > value + tol else "at the level")
-            events.append(LevelEvent(symbol, label, value, rule.name, ts,
-                                     float(bar["open"]), float(bar["high"]),
-                                     float(bar["low"]), float(bar["close"]), approach))
+            side = _came_from(df, ts, value, tol)
+            now_side = _side(bar["close"], value, tol)
+            outcome = ("UNDECIDED" if now_side is None
+                       else "REJECTION" if now_side == side else "BREAK")
+            emit(label, value, side, outcome)
             for k in keys:
                 st["touched"][k] = bar_end.isoformat()
-            st["count"] += 1
+            if outcome != "REJECTION":
+                st["watch"][f"{label}|{rule.name}"] = {
+                    "kind": outcome, "value": value, "side": side, "since": bar_end.isoformat()}
 
     st["cursor"] = (closed.index[-1] + step).isoformat()
     return events, st
@@ -219,15 +289,12 @@ def check_levels(
 # Message text (kept short; AlertManager posts it URL-safe, so '+' is fine)
 # --------------------------------------------------------------------------
 def format_events(symbol: str, events: list[LevelEvent]) -> str:
-    """One short line per bar:
-    'SPY touched PDH 602.10 from below, PDL+PDC 598.50 from above (11:40)'"""
-    by_bar: dict[pd.Timestamp, list[LevelEvent]] = {}
-    for e in events:
-        by_bar.setdefault(e.bar_time, []).append(e)
-
+    """One short line per event:
+    'SPY BREAK PDH 602.10 from below, close 602.55 (+0.07%) (11:40)'"""
     lines = []
-    for ts, evs in sorted(by_bar.items()):
-        tag = "" if evs[0].session == "regular" else f" [{evs[0].session}]"
-        touched = ", ".join(f"{e.level} {e.value:.2f} {e.approach}" for e in evs)
-        lines.append(f"{symbol} touched {touched} ({ts:%H:%M}){tag}")
+    for e in sorted(events, key=lambda e: e.bar_time):
+        tag = "" if e.session == "regular" else f" [{e.session}]"
+        dist = (e.close / e.value - 1.0) * 100.0
+        lines.append(f"{symbol} {e.outcome} {e.level} {e.value:.2f} {e.approach}, "
+                     f"close {e.close:.2f} ({dist:+.2f}%) ({e.bar_time:%H:%M}){tag}")
     return "\n".join(lines)

@@ -107,9 +107,11 @@ STATE_KEY = "alpaca_alerts"              # row id: use another key per project/e
 # main.py on the 5m frame that was already fetched for the MACD analysis.
 LEVEL_ALERTS_ENABLED = True
 LEVEL_MAX_AGE_MIN = 10        # no saved state: only bars that closed within this many minutes
-LEVEL_CATCHUP_MIN = 30        # with saved state: also catch bars missed by skipped runs, up to this old
+LEVEL_CATCHUP_MIN = 10        # with saved state: also catch bars missed by skipped runs, up to this old
 LEVEL_REARM_MIN = 0           # 0 = each level alerts once per day; N = may alert again after N min
-LEVEL_MAX_ALERTS_PER_DAY = 6  # per symbol, all levels together
+LEVEL_MAX_ALERTS_PER_DAY = 12 # per symbol, all levels together (follow-ups count too)
+LEVEL_RETEST_BARS = 6         # 5m bars to wait for a follow-up after Undecided / Break
+LEVEL_SYMBOLS = ["SPY", "GLD"]   # level alerts only for these; [] = none
 
 # MACD alerts are NOT time-limited (they also fire after 16:00 ET). Level-touch
 # alerts only fire inside the sessions below (regular session, 09:30-16:00).
@@ -123,6 +125,8 @@ LEVEL_MAX_ALERTS_PER_DAY = 6  # per symbol, all levels together
 #              DH/DL (running day high/low) are dynamic and not supported.
 #              Levels within 0.03% of each other count as one ("PDL+PDC").
 #   tol_pct  : a touch = the bar's price path comes within this % of the level.
+#              Also the margin a bar must CLOSE beyond a level to count as a
+#              Break (other side) or Rejection (same side), else Undecided.
 LEVEL_SESSIONS = [
     {"name": "regular", "start": dt_time(10, 00), "end": dt_time(16, 0), "enabled": True,
      "tol_pct": 0.03,

@@ -6,6 +6,7 @@ Run with:
     python main.py SPY --end "2026-11-13 11:45"      # debug: data as of 11/13 11:45 AM ET
     python main.py SPY --end "11/13/2026 11:45 AM"   # same, US format
     python main.py --dry-run                # analyze/print only: no alert, no state
+    python main.py IWM,QQQ --level-symbols SPY	# None, since SPY and GLD aren't in this run
 
 --end is for debugging: times are US/Eastern, the analysis sees only bars
 closed by then, and no alert is sent and no state is written.
@@ -93,8 +94,13 @@ def parse_args(argv=None):
                         help="Skip level-touch alerts (MACD alerts only).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Analyze and print, but don't send alerts or record state.")
+    parser.add_argument("--level-symbols", default="", metavar="SYMS",
+                        help="Comma-separated symbols to add to config.LEVEL_SYMBOLS "
+                             "(default: add all the run's symbols).")
     args = parser.parse_args(argv)
     args.symbols = parse_symbols(args.symbols)
+    extra = parse_symbols([args.level_symbols]) if args.level_symbols else args.symbols
+    args.level_symbols = list(dict.fromkeys([*config.LEVEL_SYMBOLS, *extra]))  # no duplicates
     args.tail_tf = [t.strip() for t in args.tail_tf.split(",") if t.strip()]
     args.dry_run = args.dry_run or args.end is not None
     return args
@@ -254,7 +260,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
                     sig_msgs.append(build_message(result, sig))
 
         levels_str = ""
-        if sig_msgs and sr is not None:
+        if sig_msgs and sr is not None and sym in config.LEVEL_SYMBOLS:
             base = result.frames[config.BASE_RULE]
             last_close = float(base["close"].iloc[-1])
             levels_str = levels_text(sr, last_close)
