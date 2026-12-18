@@ -34,7 +34,7 @@ import config
 from alertManager import AlertManager
 from barUtils import drop_incomplete_last_candle, resample_bars
 from dataAnalyzer import AnalyzerSettings, SignalAnalyzer
-from main import LABEL, combine_messages, parse_args, print_tail
+from main import LABEL, MARK, combine_messages, parse_args, print_tail
 
 log = logging.getLogger("ht15")
 
@@ -100,8 +100,8 @@ def default_analyzer15() -> SignalAnalyzer:
 def build_message15(result, sig) -> str:
     """'SPY 15min MACD Bullish (11:30) close 750.44' (or RSI ...), one per signal."""
     ts = pd.Timestamp(sig.row.name)
-    return (f"{result.symbol} {SIGNAL_RULE} {sig.indicator.upper()} {LABEL[sig.direction]} "
-            f"({ts:%H:%M}) close {sig.row['close']}")
+    return (f"{MARK[sig.direction]} {result.symbol} {SIGNAL_RULE} {sig.indicator.upper()} "
+            f"{LABEL[sig.direction]} ({ts:%H:%M}) close {sig.row['close']}")
 
 
 def main(argv=None, analyzer: SignalAnalyzer | None = None) -> int:

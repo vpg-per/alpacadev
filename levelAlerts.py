@@ -262,6 +262,7 @@ def check_levels(
         # Levels valid for this bar, near-coincident ones merged ("PDL+PDC").
         avail = [(n, levels[n][0]) for n in rule.families
                  if n in levels and ts.time() >= levels[n][1]]
+        pending = []          # first touches on this bar: (label, value, side, outcome)
         for label, value in cluster_levels(avail):
             tol = value * rule.tol_pct / 100.0
             if not (low <= value + tol and high >= value - tol):
@@ -274,12 +275,19 @@ def check_levels(
             now_side = _side(bar["close"], value, tol)
             outcome = ("UNDECIDED" if now_side is None
                        else "REJECTION" if now_side == side else "BREAK")
-            emit(label, value, side, outcome)
+            pending.append((label, value, side, outcome))
             for k in keys:
                 st["touched"][k] = bar_end.isoformat()
             if outcome != "REJECTION":
                 st["watch"][f"{label}|{rule.name}"] = {
                     "kind": outcome, "value": value, "side": side, "since": bar_end.isoformat()}
+
+        # If any level on this bar got a clear answer, its UNDECIDED touches are redundant.
+        has_clear = any(o in ("REJECTION", "BREAK") for *_, o in pending)
+        for label, value, side, outcome in pending:
+            if has_clear and outcome == "UNDECIDED":
+                continue
+            emit(label, value, side, outcome)
 
     st["cursor"] = (closed.index[-1] + step).isoformat()
     return events, st
@@ -288,13 +296,28 @@ def check_levels(
 # --------------------------------------------------------------------------
 # Message text (kept short; AlertManager posts it URL-safe, so '+' is fine)
 # --------------------------------------------------------------------------
+def _marker(e: LevelEvent) -> str:
+    """⚪ undecided; 🟢 / 🔴 by which side of the level the bar closed on."""
+    if e.outcome == "UNDECIDED":
+        return "⚪"
+    return "🟢" if e.close > e.value else "🔴"
+
+
 def format_events(symbol: str, events: list[LevelEvent]) -> str:
-    """One short line per event:
-    'SPY BREAK PDH 602.10 from below, close 602.55 (+0.07%) (11:40)'"""
-    lines = []
+    """One short line per (bar, outcome, approach, session). Levels that got the
+    same result on the same bar are merged into one sentence:
+    '🟢 QQQ BREAK PDC+PDH 667.60 and ORH 669.15 from below, close 669.45 (+0.28%, +0.04%) (10:20)'"""
+    groups: dict[tuple, list[LevelEvent]] = {}
     for e in sorted(events, key=lambda e: e.bar_time):
-        tag = "" if e.session == "regular" else f" [{e.session}]"
-        dist = (e.close / e.value - 1.0) * 100.0
-        lines.append(f"{symbol} {e.outcome} {e.level} {e.value:.2f} {e.approach}, "
-                     f"close {e.close:.2f} ({dist:+.2f}%) ({e.bar_time:%H:%M}){tag}")
+        groups.setdefault((e.bar_time, e.outcome, e.approach, e.session), []).append(e)
+
+    lines = []
+    for (bar_time, outcome, approach, session), grp in groups.items():
+        grp = sorted(grp, key=lambda e: e.value)
+        tag = "" if session == "regular" else f" [{session}]"
+        names = [f"{e.level} {e.value:.2f}" for e in grp]
+        level_text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+        dists = ", ".join(f"{(e.close / e.value - 1.0) * 100.0:+.2f}%" for e in grp)
+        lines.append(f"{_marker(grp[0])} {symbol} {outcome} {level_text} {approach}, "
+                     f"close {grp[0].close:.2f} ({dists}) ({bar_time:%H:%M}){tag}")
     return "\n".join(lines)

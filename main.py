@@ -53,6 +53,7 @@ from stateStore import get_store
 
 log = logging.getLogger("main")
 LABEL = {"Up": "Bullish", "Down": "Bearish"}
+MARK = {"Up": "🟢", "Down": "🔴"}
 
 
 def parse_symbols(tokens) -> list[str]:
@@ -173,8 +174,8 @@ def build_message(result: AnalysisResult, sig: Signal | None = None) -> str:
     sig = sig or result.signals[0]
     ts = pd.Timestamp(sig.row.name)
     base = next(iter(result.frames))
-    return (f"{result.symbol} {base} {sig.indicator.upper()} {LABEL[sig.direction]} "
-            f"({ts:%H:%M}) close {sig.row['close']}")
+    return (f"{MARK[sig.direction]} {result.symbol} {base} {sig.indicator.upper()} "
+            f"{LABEL[sig.direction]} ({ts:%H:%M}) close {sig.row['close']}")
 
 
 def combine_messages(blocks: list[str]) -> str:
