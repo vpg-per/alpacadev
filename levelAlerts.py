@@ -123,6 +123,7 @@ class LevelEvent:
     close: float
     approach: str         # "from below" / "from above": side price came from
     outcome: str          # BREAK / REJECTION / UNDECIDED / RETEST HELD / FAILED BREAK
+    trend: str = ""       # 5m MACD trend on the touch bar ("Up"/"Down"/"Neutral"); set by main.py
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +179,24 @@ def _follow_up(watch: dict, bar: pd.Series, tol: float) -> str | None:
         return "FAILED BREAK"
     returned = bar["low"] <= value + tol if now_side == "above" else bar["high"] >= value - tol
     return "RETEST HELD" if returned else None
+
+
+def _prev_touched(df: pd.DataFrame, ts: pd.Timestamp, members: list, levels: dict,
+                  value: float, tol: float, step: pd.Timedelta) -> bool:
+    """True if the bar right before `ts` already touched this level (same path
+    rule as the touch test). The level must have existed at that earlier bar
+    (e.g. ORH/ORL do not exist before 10:00), and the bars must be contiguous."""
+    i = df.index.get_loc(ts)
+    if i == 0 or df.index[i - 1] != ts - step:
+        return False
+    prev_ts = df.index[i - 1]
+    if not any(levels[m][1] <= prev_ts.time() for m in members if m in levels):
+        return False
+    low, high = float(df["low"].iloc[i - 1]), float(df["high"].iloc[i - 1])
+    if i >= 2 and df.index[i - 2] == prev_ts - step:      # include the gap from its prev close
+        pc = float(df["close"].iloc[i - 2])
+        low, high = min(low, pc), max(high, pc)
+    return low <= value + tol and high >= value - tol
 
 
 def check_levels(
@@ -275,6 +294,11 @@ def check_levels(
             now_side = _side(bar["close"], value, tol)
             outcome = ("UNDECIDED" if now_side is None
                        else "REJECTION" if now_side == side else "BREAK")
+            # Previous candle already touched this level: this is the same visit,
+            # not a new one. Skip it (nothing recorded). A BREAK still alerts.
+            if outcome != "BREAK" and _prev_touched(
+                    df, ts, label.split("+"), levels, value, tol, step):
+                continue
             pending.append((label, value, side, outcome))
             for k in keys:
                 st["touched"][k] = bar_end.isoformat()
@@ -282,10 +306,11 @@ def check_levels(
                 st["watch"][f"{label}|{rule.name}"] = {
                     "kind": outcome, "value": value, "side": side, "since": bar_end.isoformat()}
 
-        # If any level on this bar got a clear answer, its UNDECIDED touches are redundant.
-        has_clear = any(o in ("REJECTION", "BREAK") for *_, o in pending)
+        # UNDECIDED first touches send no message. The level is already marked as
+        # touched and its watch is open (above), so a later BREAK / REJECTION
+        # follow-up still alerts.
         for label, value, side, outcome in pending:
-            if has_clear and outcome == "UNDECIDED":
+            if outcome == "UNDECIDED":
                 continue
             emit(label, value, side, outcome)
 
@@ -298,7 +323,7 @@ def check_levels(
 # --------------------------------------------------------------------------
 def _marker(e: LevelEvent) -> str:
     """⚪ undecided; 🟢 / 🔴 by which side of the level the bar closed on."""
-    if e.outcome == "UNDECIDED":
+    if e.outcome == "UNDECIDED" or (e.outcome == "REJECTION" and e.trend == "Neutral"):
         return "⚪"
     return "🟢" if e.close > e.value else "🔴"
 

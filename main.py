@@ -41,6 +41,7 @@ cover the regular session only.
 import argparse
 import logging
 import sys
+from dataclasses import replace
 
 import pandas as pd
 
@@ -178,6 +179,30 @@ def build_message(result: AnalysisResult, sig: Signal | None = None) -> str:
             f"{LABEL[sig.direction]} ({ts:%H:%M}) close {sig.row['close']}")
 
 
+def filter_rejections_by_macd(events: list, base: pd.DataFrame) -> list:
+    """Apply the 5m MACD trend (on the bar that touched the level) to REJECTION
+    alerts only; BREAK and the other outcomes pass through untouched.
+      MACD Up      -> drop red (close below the level) rejections, keep green
+      MACD Down    -> drop green (close above the level) rejections, keep red
+      MACD Neutral -> keep, shown with a white circle
+    No MACD column on the frame (e.g. SIGNAL_INDICATORS = ["rsi"]): no filtering."""
+    if not events or base is None or "MACDTrend" not in base.columns:
+        return events
+    kept = []
+    for e in events:
+        trend = base["MACDTrend"].get(e.bar_time)
+        if e.outcome != "REJECTION" or trend is None:
+            kept.append(e)
+            continue
+        green = e.close > e.value
+        if (trend == "Up" and not green) or (trend == "Down" and green):
+            log.info("Dropped %s %s REJECTION %s (%s): 5m MACD is %s",
+                     e.symbol, "green" if green else "red", e.level, f"{e.bar_time:%H:%M}", trend)
+            continue
+        kept.append(replace(e, trend=trend))
+    return kept
+
+
 def combine_messages(blocks: list[str]) -> str:
     """ONE Telegram message for the whole run: one block per symbol, blank
     line between blocks, no header."""
@@ -240,6 +265,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
                 lvl_state = None if args.dry_run else state.get("_levels", {}).get(sym)
                 events, level_updates[sym] = check_levels(
                     sym, result.frames[config.BASE_RULE], sr, now, lvl_state, level_settings)
+                events = filter_rejections_by_macd(events, result.frames[config.BASE_RULE])
                 touch_text = format_events(sym, events) if events else ""
             except Exception:
                 log.exception("Level check failed for %s", sym)
