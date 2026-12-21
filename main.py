@@ -16,7 +16,7 @@ Levels (levels.py) are attached to every alert, gated by the run time (ET):
   * from 09:30   -> pre-market high/low (PMH/PML) added
   * from 10:00   -> opening range high/low (ORH/ORL) added, but only once the
                     09:55 bar is in the data (otherwise ignored for that run)
-  * from 10:30   -> regular-session day high/low (DH/DL, no pre-market) added
+  * from 13:00   -> day high/low (DH/DL, includes pre-market) added
 The nearest resistances (R1, R2, ...) above and supports (S1, S2, ...) below
 the current price are shown, e.g.
   R1 711.72 (ORL) · R2 714.96 (PMH) · R3 715.75 (PDL+PDC) ‖ S1 692.15 (PML) · S2 686.75 (DL)
@@ -27,6 +27,10 @@ Level-touch alerts (levelAlerts.py) use the 5m frame already fetched for the
 MACD analysis -- no extra data requests. When a closed bar's price path touches
 a level (PDH PDL PDC PMH PML ORH ORL; near-identical levels count as one) a line
 is added to the alert. Use --no-levels to switch them off for a run.
+Swing highs/lows (swing.py: confirmed 5m swings of today's session) and the
+running day high/low (from 11:30) are watched too. Alerts read "Bullish reversal
+at ..." (a bounce) or "Bullish trend continuation: ..." (a break), and are only
+sent when the 5m MACD trend does not contradict them (config.LEVEL_MACD_FILTER).
 
 Which indicators raise alerts is config.SIGNAL_INDICATORS (["macd"], ["rsi"] or
 both). Each indicator is checked independently and gets its own alert line
@@ -36,12 +40,14 @@ key (MACD keeps the plain symbol key; others use "SYM:rsi").
 Fewer messages: everything found in a run goes out as ONE Telegram message,
 with ONE block per symbol (MACD line, touch line, levels line). MACD alerts
 are not time-limited (they also fire after 16:00 ET); level-touch alerts
-cover the regular session only.
+cover the regular session, and swing alerts also run pre-market, after-hours and
+overnight (delayed overnight data is accepted, see config.LEVEL_SESSIONS).
 """
 import argparse
 import logging
 import sys
 from dataclasses import replace
+from datetime import time as dt_time
 
 import pandas as pd
 
@@ -54,6 +60,7 @@ from stateStore import get_store
 
 log = logging.getLogger("main")
 LABEL = {"Up": "Bullish", "Down": "Bearish"}
+OPENING_RANGE_LAST_BAR = dt_time(9, 55)   # the 09:55 bar must be present for ORH/ORL
 MARK = {"Up": "🟢", "Down": "🔴"}
 
 
@@ -142,21 +149,31 @@ def levels_for(result: AnalysisResult, now: pd.Timestamp) -> SupportResistance |
     """S/R levels for the session `now` falls in, built from the 5m frame.
 
     Time gates (levels.py): pre-market levels only from 09:30 ET, opening
-    range (09:30-10:00) only from 10:00 and once the 09:55 bar is present,
-    regular-session day extremes only from 10:30. Returns None (and logs) if
+    range (09:30-10:00) only from 10:00, day extremes (incl. pre-market) only
+    from 13:00. This project adds one more gate: ORH/ORL only once the 09:55
+    bar is present (see below). Returns None (and logs) if
     levels can't be built -- the alert still goes out, just without levels.
     """
     base = result.frames.get(config.BASE_RULE)
     if base is None or base.empty:
         return None
+    # levels.py (shared with another project) builds the opening range from
+    # 10:00 even if a lagging feed has only part of 09:30-10:00. Here ORH/ORL
+    # are trusted only once a bar at/after 09:55 is in the data; otherwise the
+    # levels are built as of 09:59:59, which simply leaves ORH/ORL out.
+    asof = now
+    if now.time() >= OPENING_RANGE_END:
+        today = base.loc[base.index.date == now.date()]
+        if not (today.index.time >= OPENING_RANGE_LAST_BAR).any():
+            asof = now.normalize() + pd.Timedelta(hours=9, minutes=59, seconds=59)
+            if now.time() < REGULAR_END:
+                log.info("%s: opening range not complete yet (09:55 bar missing); "
+                         "ORH/ORL ignored this run", result.symbol)
     try:
-        sr = build_levels(base, now.date(), now)
+        sr = build_levels(base, now.date(), asof)
     except Exception as e:
         log.warning("Levels unavailable for %s: %s", result.symbol, e)
         return None
-    if sr.opening_range is None and OPENING_RANGE_END <= now.time() < REGULAR_END:
-        log.info("%s: opening range not complete yet (09:55 bar missing); ORH/ORL ignored this run",
-                 result.symbol)
     return sr
 
 
@@ -179,25 +196,31 @@ def build_message(result: AnalysisResult, sig: Signal | None = None) -> str:
             f"{LABEL[sig.direction]} ({ts:%H:%M}) close {sig.row['close']}")
 
 
-def filter_rejections_by_macd(events: list, base: pd.DataFrame) -> list:
-    """Apply the 5m MACD trend (on the bar that touched the level) to REJECTION
-    alerts only; BREAK and the other outcomes pass through untouched.
-      MACD Up      -> drop red (close below the level) rejections, keep green
-      MACD Down    -> drop green (close above the level) rejections, keep red
-      MACD Neutral -> keep, shown with a white circle
-    No MACD column on the frame (e.g. SIGNAL_INDICATORS = ["rsi"]): no filtering."""
-    if not events or base is None or "MACDTrend" not in base.columns:
+def filter_events_by_macd(events: list, base: pd.DataFrame) -> list:
+    """Confirm level alerts with the 5m MACD trend on the bar that produced them.
+    Direction = side the bar closed on (above the level = bullish, below = bearish).
+      MACD Up      -> drop bearish alerts, keep bullish
+      MACD Down    -> drop bullish alerts, keep bearish
+      MACD Neutral -> keep, shown with a white circle (config.LEVEL_MACD_NEUTRAL_SEND)
+    UNDECIDED touches are never sent, so they are left alone. Switch the whole
+    filter off with config.LEVEL_MACD_FILTER = False. No MACD column on the frame
+    (e.g. SIGNAL_INDICATORS = ["rsi"]): no filtering."""
+    if (not getattr(config, "LEVEL_MACD_FILTER", True) or not events
+            or base is None or "MACDTrend" not in base.columns):
         return events
+    neutral_ok = getattr(config, "LEVEL_MACD_NEUTRAL_SEND", True)
     kept = []
     for e in events:
         trend = base["MACDTrend"].get(e.bar_time)
-        if e.outcome != "REJECTION" or trend is None:
+        if e.outcome == "UNDECIDED" or trend is None:
             kept.append(e)
             continue
-        green = e.close > e.value
-        if (trend == "Up" and not green) or (trend == "Down" and green):
-            log.info("Dropped %s %s REJECTION %s (%s): 5m MACD is %s",
-                     e.symbol, "green" if green else "red", e.level, f"{e.bar_time:%H:%M}", trend)
+        bullish = e.close > e.value
+        against = (trend == "Up" and not bullish) or (trend == "Down" and bullish)
+        if against or (trend == "Neutral" and not neutral_ok):
+            log.info("Dropped %s %s %s %s (%s): 5m MACD is %s", e.symbol,
+                     "bullish" if bullish else "bearish", e.outcome, e.level,
+                     f"{e.bar_time:%H:%M}", trend)
             continue
         kept.append(replace(e, trend=trend))
     return kept
@@ -265,7 +288,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
                 lvl_state = None if args.dry_run else state.get("_levels", {}).get(sym)
                 events, level_updates[sym] = check_levels(
                     sym, result.frames[config.BASE_RULE], sr, now, lvl_state, level_settings)
-                events = filter_rejections_by_macd(events, result.frames[config.BASE_RULE])
+                events = filter_events_by_macd(events, result.frames[config.BASE_RULE])
                 touch_text = format_events(sym, events) if events else ""
             except Exception:
                 log.exception("Level check failed for %s", sym)

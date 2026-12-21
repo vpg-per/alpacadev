@@ -109,9 +109,33 @@ LEVEL_ALERTS_ENABLED = True
 LEVEL_MAX_AGE_MIN = 10        # no saved state: only bars that closed within this many minutes
 LEVEL_CATCHUP_MIN = 10        # with saved state: also catch bars missed by skipped runs, up to this old
 LEVEL_REARM_MIN = 0           # 0 = each level alerts once per day; N = may alert again after N min
-LEVEL_MAX_ALERTS_PER_DAY = 12 # per symbol, all levels together (follow-ups count too)
+LEVEL_MAX_ALERTS_PER_DAY = 50 # per symbol, all levels together (follow-ups count too)
 LEVEL_RETEST_BARS = 6         # 5m bars to wait for a follow-up after Undecided / Break
 LEVEL_SYMBOLS = ["SPY", "GLD"]   # level alerts only for these; [] = none
+
+# 5m MACD confirmation of level alerts (main.py). Direction = side the bar closed
+# on (above = bullish, below = bearish). MACD Up drops bearish alerts, MACD Down
+# drops bullish ones; Neutral is sent with a white circle (or dropped if
+# LEVEL_MACD_NEUTRAL_SEND is False). Applies to every outcome except UNDECIDED.
+LEVEL_MACD_FILTER = True
+LEVEL_MACD_NEUTRAL_SEND = True
+
+# Day high/low (DH/DL): regular-session extreme BEFORE the bar, from DAYX_START.
+# They keep moving, so they may alert again after this many minutes.
+DAYX_START = dt_time(11, 30)
+LEVEL_DAYX_REARM_MIN = 30
+
+# Swing high/low levels (swing.py): last 24h of 5m bars, any session, confirmed
+# swings only. A swing = highest/lowest of SWING_LEFT bars before and SWING_RIGHT
+# bars after; it must be SWING_MIN_MOVE_PCT % away from the previous opposite
+# swing. Keep the last SWING_KEEP unbroken swings per side.
+SWING_ENABLED = True
+SWING_LEFT = 3
+SWING_RIGHT = 3
+SWING_MIN_MOVE_PCT = 0.04     # % of price (about 0.3 points on SPY)
+SWING_KEEP = 2
+SWING_LOOKBACK_HOURS = 24     # swings come from this many hours of bars (any session)
+SWING_RECENT_BROKEN_MIN = 60  # a swing broken this recently is still checked
 
 # MACD alerts are NOT time-limited (they also fire after 16:00 ET). Level-touch
 # alerts only fire inside the sessions below (regular session, 09:30-16:00).
@@ -122,13 +146,27 @@ LEVEL_SYMBOLS = ["SPY", "GLD"]   # level alerts only for these; [] = none
 #              PDH PDL PDC (previous day high/low/close),
 #              PMH PML (pre-market, from 09:30), ORH ORL (opening range, from
 #              10:00, only once the 09:55 bar is in the data).
-#              DH/DL (running day high/low) are dynamic and not supported.
+#              SWH SWL (confirmed swing high/low, see swing.py) and
+#              DH DL (day high/low before the bar, from DAYX_START).
 #              Levels within 0.03% of each other count as one ("PDL+PDC").
 #   tol_pct  : a touch = the bar's price path comes within this % of the level.
 #              Also the margin a bar must CLOSE beyond a level to count as a
 #              Break (other side) or Rejection (same side), else Undecided.
+_SWING_ONLY = ["SWH", "SWL"]
 LEVEL_SESSIONS = [
     {"name": "regular", "start": dt_time(10, 00), "end": dt_time(16, 0), "enabled": True,
      "tol_pct": 0.03,
-     "families": ["PDH", "PDL", "PDC", "PMH", "PML", "ORH", "ORL"]},
+     "families": ["PDH", "PDL", "PDC", "PMH", "PML", "ORH", "ORL", "SWH", "SWL", "DH", "DL"]},
+    # Swing alerts around the clock. Extended-hours bars are thin, so the touch
+    # tolerance is wider. Sessions cannot wrap midnight, hence two overnight rows.
+    # lag_min: overnight bars come from Alpaca "boats" only (no Yahoo patch) and
+    # arrive 15+ min late, so bars up to that much older are still alerted.
+    {"name": "premarket", "start": dt_time(4, 0), "end": dt_time(10, 0), "enabled": True,
+     "tol_pct": 0.05, "families": _SWING_ONLY},
+    {"name": "afterhours", "start": dt_time(16, 0), "end": dt_time(20, 0), "enabled": True,
+     "tol_pct": 0.05, "families": _SWING_ONLY},
+    {"name": "overnight", "start": dt_time(20, 0), "end": dt_time(23, 59, 59), "enabled": True,
+     "tol_pct": 0.05, "lag_min": 30, "families": _SWING_ONLY},
+    {"name": "overnight", "start": dt_time(0, 0), "end": dt_time(4, 0), "enabled": True,
+     "tol_pct": 0.05, "lag_min": 30, "families": _SWING_ONLY},
 ]

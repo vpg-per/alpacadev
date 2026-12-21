@@ -2,21 +2,20 @@
 already fetches, and gated by the time the application RUNS ("as of" time).
 
 Level families:
-  * previous day high/low/close (PDH/PDL/PDC)
+  * previous day high/low/close (PDH/PDL/PDC) + classic pivot P/R1/S1
     -- always available (last regular session before the day)
   * pre-market high/low (PMH/PML, 04:00-09:30 ET)
     -- ONLY when the run is at/after 09:30; before the open they are
        ignored per strategy spec ("they don't exist at that time")
   * opening range high/low (ORH/ORL, 09:30-10:00 ET)
-    -- ONLY once the range is complete: run at/after 10:00 AND the 09:55 bar
-       is present in the data. Otherwise they are ignored for that run.
-  * day high/low of the REGULAR session so far (DH/DL, 09:30-16:00 ET,
-    pre-market NOT included) -- ONLY for runs at/after 10:30
+    -- ONLY once the range is complete (run at/after 10:00)
+  * day high/low incl. pre-market (DH/DL, 04:00-16:00 ET so far)
+    -- ONLY for runs at/after 13:00
 
 Pure functions on a 5-min OHLCV frame (no network, no config, no state).
 
     sr = build_levels(df, day, now)   # now = tz-aware "as of" time
-    sr.labeled()                      # {"PDH": ..., "PDL": ..., "PDC": ..., "ORH": ..., "DH": ...}
+    sr.labeled()                      # {"PDH": ..., "ORH": ..., "DH": ...}
     levels_line(sr)                   # "PDH 602.1 PDL 595.0 ..." (available families)
     nearest_line(sr, price)           # "R 602.1 (0.14%) | R 605.3 (0.67%) | S 601.0 (0.04%) ..."
     nearest_levels(sr, price)         # closest resistance above / support below
@@ -48,15 +47,13 @@ PREMARKET_END = dt_time(9, 30)
 # When each level family becomes available during the trading day (ET):
 PREMARKET_READY = dt_time(9, 30)       # pre-market levels ignored before the open
 OPENING_RANGE_END = dt_time(10, 0)     # 09:30-10:00 range complete at 10:00
-OPENING_RANGE_LAST_BAR = dt_time(9, 55)  # the 09:55 bar must be in the data
-DAY_EXTREMES_READY = dt_time(10, 30)  # regular-session day high/low from 10:30
+DAY_EXTREMES_READY = dt_time(13, 0)   # day high/low incl. pre-market from 13:00
 
 # Nearest-level display (nearest_named / levels_summary)
 NEAR_BEFORE_OR = 2        # levels per side before the opening range is complete (< 10:00)
 NEAR_AFTER_OR = 3         # levels per side from 10:00
 MERGE_PCT = 0.03          # levels closer than this % are shown as one (e.g. PDL+PML)
 EXT_SESSIONS = 5          # prior sessions for the 5-day high/low extension levels
-                          # (needs ~10 calendar days of bars: config.LOOKBACK_DAYS)
 
 
 # --------------------------------------------------------------------------
@@ -92,13 +89,13 @@ class SupportResistance:
     resistance: unique candidates strictly above the reference price (previous
                 day close), sorted DESCENDING (highest first).
     support:    unique candidates strictly below it, sorted ASCENDING.
-    candidates: every level candidate (PDH, PDL and any available
+    candidates: every level candidate (PDH, PDL, R1, S1 and any available
                 PM/OR/day high-low), ascending. nearest_levels() uses this
                 pool and splits it around the CURRENT price, not around the
                 reference close.
-    The previous close is context, not a directional candidate.
+    The close itself and the pivot P are context, not directional levels.
     Families not yet available at `now` (pre-market before 09:30, opening
-    range before 10:00, day extremes before 10:30) are None.
+    range before 10:00, day extremes before 13:00) are None.
     """
     day: dt_date
     asof: pd.Timestamp | None
@@ -106,6 +103,7 @@ class SupportResistance:
     premarket: SessionExtremes | None
     opening_range: SessionExtremes | None
     day_extremes: SessionExtremes | None
+    pivot: float
     resistance: tuple[float, ...]
     support: tuple[float, ...]
     candidates: tuple[float, ...] = ()
@@ -118,6 +116,7 @@ class SupportResistance:
             "PDH": self.previous_day.high,
             "PDL": self.previous_day.low,
             "PDC": self.previous_day.close,
+            "P": self.pivot,
         }
         if self.premarket is not None:
             out["PMH"] = self.premarket.high
@@ -176,12 +175,10 @@ def previous_day_levels(df: pd.DataFrame, day: dt_date) -> DailyLevels:
 # --------------------------------------------------------------------------
 # Level math
 # --------------------------------------------------------------------------
-def _opening_range_complete(df: pd.DataFrame, day: dt_date) -> bool:
-    """True when the data holds the 09:55 bar (or any later bar) of `day`,
-    i.e. the 09:30-10:00 range has fully formed. Robust for thin symbols that
-    skip the odd 5-minute bar, but False if the feed is lagging."""
-    mask = (df.index.date == day) & (df.index.time >= OPENING_RANGE_LAST_BAR)
-    return bool(mask.any())
+def pivot_point(high: float, low: float, close: float) -> dict[str, float]:
+    """Classic floor-trader pivot from the previous H/L/C."""
+    p = (high + low + close) / 3.0
+    return {"P": round(p, 2), "R1": round(2 * p - low, 2), "S1": round(2 * p - high, 2)}
 
 
 def _prior_sessions_range(df: pd.DataFrame, day: dt_date, sessions: int):
@@ -200,8 +197,7 @@ def build_levels(df: pd.DataFrame, day: dt_date,
 
     `now=None` means "end of day": every family is included. Time gates:
     pre-market levels only at/after 09:30, opening range only at/after
-    10:00 with the 09:55 bar present, day extremes (regular session only)
-    at/after 10:30.
+    10:00, day extremes only at/after 13:00.
     """
     df = df.sort_index()
     now_ts = pd.Timestamp(now) if now is not None else None
@@ -212,22 +208,20 @@ def build_levels(df: pd.DataFrame, day: dt_date,
     asof_time = now_ts.time() if now_ts is not None else dt_time(23, 59)
 
     prev = previous_day_levels(df, day)
+    piv = pivot_point(prev.high, prev.low, prev.close)
 
     premarket = (_session_extremes(df, day, PREMARKET_START, PREMARKET_END)
                  if asof_time >= PREMARKET_READY else None)
-    # Opening range: only when complete AND the 09:55 bar is in the data,
-    # otherwise ignored (a lagging feed would give a partial range).
     opening_range = (_session_extremes(df, day, REGULAR_START, OPENING_RANGE_END)
-                     if asof_time >= OPENING_RANGE_END and _opening_range_complete(df, day)
-                     else None)
-    # Day extremes = regular session so far (09:30-16:00 ET); pre-market and
-    # after-hours bars are excluded.
-    day_extremes = (_session_extremes(df, day, REGULAR_START, REGULAR_END)
+                     if asof_time >= OPENING_RANGE_END else None)
+    # Day extremes = 04:00-16:00 ET so far (pre-market + regular session;
+    # after-hours 16:00-20:00 bars stay excluded).
+    day_extremes = (_session_extremes(df, day, PREMARKET_START, REGULAR_END)
                     if asof_time >= DAY_EXTREMES_READY else None)
 
     ref = prev.close
-    res_candidates = [prev.high]
-    sup_candidates = [prev.low]
+    res_candidates = [prev.high, piv["R1"]]
+    sup_candidates = [prev.low, piv["S1"]]
     for ext in (premarket, opening_range, day_extremes):
         if ext is not None:
             res_candidates.append(ext.high)
@@ -237,7 +231,7 @@ def build_levels(df: pd.DataFrame, day: dt_date,
     support = tuple(sorted({round(v, 2) for v in sup_candidates if v < ref}))
     candidates = tuple(sorted({round(v, 2) for v in res_candidates + sup_candidates}))
 
-    # Named levels for the nearest-levels display (PDC included).
+    # Named levels for the nearest-levels display (no pivot R1/S1, PDC included).
     named = [("PDH", prev.high), ("PDL", prev.low), ("PDC", prev.close)]
     if premarket is not None:
         named += [("PMH", premarket.high), ("PML", premarket.low)]
@@ -247,7 +241,8 @@ def build_levels(df: pd.DataFrame, day: dt_date,
         named += [("DH", day_extremes.high), ("DL", day_extremes.low)]
 
     # Fallback levels, used only when price is beyond every named level.
-    extension = []
+    rng = prev.high - prev.low
+    extension = [("PR2", round(piv["P"] + rng, 2)), ("PS2", round(piv["P"] - rng, 2))]
     five = _prior_sessions_range(df, day, EXT_SESSIONS)
     if five is not None:
         extension += [("5DH", five[0]), ("5DL", five[1])]
@@ -259,7 +254,7 @@ def build_levels(df: pd.DataFrame, day: dt_date,
     return SupportResistance(
         day=day, asof=now_ts, previous_day=prev, premarket=premarket,
         opening_range=opening_range, day_extremes=day_extremes,
-        resistance=resistance, support=support,
+        pivot=piv["P"], resistance=resistance, support=support,
         candidates=candidates,
         named=tuple((k, round(float(v), 2)) for k, v in named),
         extension=tuple(extension),
@@ -310,7 +305,7 @@ def nearest_line(sr: SupportResistance, price: float, n: int = 2) -> str:
 # --------------------------------------------------------------------------
 # Named nearest levels (Technical page): R3 .. R1 | S1 .. S3 with labels
 # --------------------------------------------------------------------------
-def cluster_levels(levels) -> list[tuple[str, float]]:
+def _cluster(levels) -> list[tuple[str, float]]:
     """Merge (label, price) pairs within MERGE_PCT of the cluster's lowest price:
     [("PDL", 748.0), ("PML", 748.1)] -> [("PDL+PML", 748.05)]. Ascending."""
     groups: list[list[tuple[str, float]]] = []
@@ -328,13 +323,13 @@ def nearest_named(sr: SupportResistance, price: float, n: int | None = None) -> 
     n defaults to NEAR_BEFORE_OR (2) per side before the opening range is
     complete, NEAR_AFTER_OR (3) after. Near-coincident levels are merged.
     If a side has fewer than n levels (price beyond them), it is topped up from
-    sr.extension (5DH/5DL, ORM+/ORM-).
+    sr.extension (PR2/PS2, 5DH/5DL, ORM+/ORM-).
     Returns {"resistance": [(label, price)] nearest first, "support": [...],
              "above_all": bool, "below_all": bool, "edge": (label, price) | None}
     where edge = highest named level when above_all, lowest when below_all."""
     if n is None:
         n = NEAR_AFTER_OR if sr.opening_range is not None else NEAR_BEFORE_OR
-    pool = cluster_levels(sr.named)
+    pool = _cluster(sr.named)
     res = [x for x in pool if x[1] > price]
     sup = [x for x in pool if x[1] <= price]
     above_all = bool(pool) and not res
@@ -344,7 +339,7 @@ def nearest_named(sr: SupportResistance, price: float, n: int | None = None) -> 
     def tol_far(x, existing):
         return all(abs(x[1] / e[1] - 1.0) * 100.0 > MERGE_PCT for e in existing)
 
-    ext = cluster_levels(sr.extension)
+    ext = _cluster(sr.extension)
     for x in ext:                                   # ascending
         if len(res) < n and x[1] > price and tol_far(x, pool + res):
             res.append(x)

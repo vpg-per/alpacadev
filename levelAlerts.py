@@ -31,7 +31,9 @@ Which bars are examined (state-driven, no re-alerts)
   (optionally re-arming after rearm_min), and a daily alert cap.
 
 Sessions (config.LEVEL_SESSIONS) decide which families are watched and with
-what tolerance (regular session only; no level alerts after 16:00). A level
+what tolerance. The regular session (10:00-16:00) watches every family; the
+extended sessions (pre-market, after-hours, overnight) watch swing levels only,
+and 'overnight' accepts older bars because that data is delayed. A level
 only counts for bars that start after it exists (pre-market levels from
 09:30, opening range from 10:00), so a bar can never "touch" a level that it
 helped to create.
@@ -56,8 +58,9 @@ from levels import (
     OPENING_RANGE_END,
     PREMARKET_READY,
     SupportResistance,
-    cluster_levels,
+    _cluster as cluster_levels,   # merge helper: named _cluster in the shared levels.py
 )
+from swing import DAYX_START, day_extremes_before, family, pretty_label, swing_levels
 
 MIDNIGHT = dt_time(0, 0)
 
@@ -80,11 +83,13 @@ class SessionRule:
     families: tuple
     tol_pct: float
     enabled: bool = True
+    lag_min: float = 0.0     # extra minutes of bar age accepted (delayed overnight data)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SessionRule":
         return cls(d["name"], d["start"], d["end"], tuple(d["families"]),
-                   float(d["tol_pct"]), bool(d.get("enabled", True)))
+                   float(d["tol_pct"]), bool(d.get("enabled", True)),
+                   float(d.get("lag_min", 0)))
 
     def contains(self, t: dt_time) -> bool:
         return self.start <= t < self.end
@@ -99,9 +104,14 @@ class LevelAlertSettings:
     rearm_min: float = config.LEVEL_REARM_MIN
     max_alerts_per_day: int = config.LEVEL_MAX_ALERTS_PER_DAY
     retest_bars: int = config.LEVEL_RETEST_BARS
+    dayx_rearm_min: float = getattr(config, "LEVEL_DAYX_REARM_MIN", 30)
     sessions: list = field(
         default_factory=lambda: [SessionRule.from_dict(d) for d in config.LEVEL_SESSIONS]
     )
+
+    def rearm_for(self, key: str) -> float:
+        """Re-arm minutes for a 'LEVEL|session' state key (day high/low re-alert sooner)."""
+        return self.dayx_rearm_min if key.split("|")[0] in DYNAMIC else self.rearm_min
 
     def session_for(self, t: dt_time) -> SessionRule | None:
         for rule in self.sessions:
@@ -130,18 +140,28 @@ class LevelEvent:
 # Level collection
 # --------------------------------------------------------------------------
 def collect_levels(df: pd.DataFrame, sr: SupportResistance,
-                   now: pd.Timestamp) -> dict[str, tuple[float, dt_time]]:
-    """{name: (value, valid_from)} of every static level available at `now`:
+                   now: pd.Timestamp) -> dict[str, tuple]:
+    """{name: (value, valid_from[, valid_to])} of every static level at `now`:
     the families levels.build_levels labelled (PDH PDL PDC, PMH PML from
-    09:30, ORH ORL from 10:00 once complete). `df` and `now` are kept for
-    API compatibility; no pivot or after-hours levels are produced."""
+    09:30, ORH ORL from 10:00 once complete) plus today's confirmed swing
+    highs/lows from swing.py (SWH10:15 ...; they also carry a valid_to).
+    Day high/low are dynamic and are added per bar in check_levels."""
     values = {k: v for k, v in sr.labeled().items() if k not in DYNAMIC}
-    return {name: (val, VALID_FROM.get(name, MIDNIGHT)) for name, val in values.items()}
+    out = {name: (val, VALID_FROM.get(name, MIDNIGHT)) for name, val in values.items()}
+    if getattr(config, "SWING_ENABLED", True):
+        out.update(swing_levels(df, now))
+    return out
 
 
 # --------------------------------------------------------------------------
 # Touch detection
 # --------------------------------------------------------------------------
+def _started(valid_from, t: pd.Timestamp) -> bool:
+    """Has a level's valid-from been reached at bar start `t`? Static levels hold a
+    time of day, swing levels a full Timestamp (they can span midnight)."""
+    return valid_from <= t if isinstance(valid_from, pd.Timestamp) else valid_from <= t.time()
+
+
 def _blocked(last, bar_end: pd.Timestamp, rearm_min: float) -> bool:
     """True if this level already alerted and may not alert again yet."""
     if last is None:
@@ -181,7 +201,7 @@ def _follow_up(watch: dict, bar: pd.Series, tol: float) -> str | None:
     return "RETEST HELD" if returned else None
 
 
-def _prev_touched(df: pd.DataFrame, ts: pd.Timestamp, members: list, levels: dict,
+def _prev_touched(df: pd.DataFrame, ts: pd.Timestamp, members: list, vfrom: dict,
                   value: float, tol: float, step: pd.Timedelta) -> bool:
     """True if the bar right before `ts` already touched this level (same path
     rule as the touch test). The level must have existed at that earlier bar
@@ -190,7 +210,7 @@ def _prev_touched(df: pd.DataFrame, ts: pd.Timestamp, members: list, levels: dic
     if i == 0 or df.index[i - 1] != ts - step:
         return False
     prev_ts = df.index[i - 1]
-    if not any(levels[m][1] <= prev_ts.time() for m in members if m in levels):
+    if not any(_started(vfrom[m], prev_ts) for m in members if m in vfrom):
         return False
     low, high = float(df["low"].iloc[i - 1]), float(df["high"].iloc[i - 1])
     if i >= 2 and df.index[i - 2] == prev_ts - step:      # include the gap from its prev close
@@ -228,13 +248,15 @@ def check_levels(
         return [], st
 
     cursor = st.get("cursor")
-    if cursor:
-        since = max(pd.Timestamp(cursor), now - pd.Timedelta(minutes=s.catchup_min))
-    else:
-        since = now - pd.Timedelta(minutes=s.max_age_min)
+    base_min = s.catchup_min if cursor else s.max_age_min
+    max_lag = max((r.lag_min for r in s.sessions if r.enabled), default=0.0)
+    floor = now - pd.Timedelta(minutes=base_min + max_lag)     # oldest bar any session accepts
+    since = max(pd.Timestamp(cursor), floor) if cursor else floor
     new_bars = closed.loc[(closed.index + step) > since]
 
     levels = collect_levels(df, sr, now)
+    vfrom = {n: v[1] for n, v in levels.items()}          # valid-from time per level
+    vfrom.update({"DH": DAYX_START, "DL": DAYX_START})
     prev_close = df["close"].shift(1)
     contiguous = df.index.to_series().diff() == step     # previous bar is the one right before
 
@@ -243,6 +265,8 @@ def check_levels(
         rule = s.session_for(ts.time())
         if rule is None:
             continue
+        if ts + step <= now - pd.Timedelta(minutes=base_min + rule.lag_min):
+            continue                    # too old for THIS session (overnight data may lag)
         pc = prev_close.loc[ts] if contiguous.loc[ts] else float("nan")
         has_pc = pc == pc                                   # not NaN
         low = min(bar["low"], pc) if has_pc else bar["low"]   # path = bar range + gap from prev close
@@ -279,8 +303,12 @@ def check_levels(
         # 2) first touches
 
         # Levels valid for this bar, near-coincident ones merged ("PDL+PDC").
-        avail = [(n, levels[n][0]) for n in rule.families
-                 if n in levels and ts.time() >= levels[n][1]]
+        avail = [(n, v[0]) for n, v in levels.items()
+                 if family(n) in rule.families and _started(v[1], ts)
+                 and (len(v) < 3 or v[2] is None or ts <= v[2])]
+        dx = day_extremes_before(df, ts) if {"DH", "DL"} & set(rule.families) else None
+        if dx is not None:                      # day high/low as of this bar's start
+            avail += [(n, v) for n, v in (("DH", dx[0]), ("DL", dx[1])) if n in rule.families]
         pending = []          # first touches on this bar: (label, value, side, outcome)
         for label, value in cluster_levels(avail):
             tol = value * rule.tol_pct / 100.0
@@ -288,7 +316,7 @@ def check_levels(
                 continue
 
             keys = [f"{m}|{rule.name}" for m in label.split("+")]
-            if any(_blocked(st["touched"].get(k), bar_end, s.rearm_min) for k in keys):
+            if any(_blocked(st["touched"].get(k), bar_end, s.rearm_for(k)) for k in keys):
                 continue
             side = _came_from(df, ts, value, tol)
             now_side = _side(bar["close"], value, tol)
@@ -297,7 +325,7 @@ def check_levels(
             # Previous candle already touched this level: this is the same visit,
             # not a new one. Skip it (nothing recorded). A BREAK still alerts.
             if outcome != "BREAK" and _prev_touched(
-                    df, ts, label.split("+"), levels, value, tol, step):
+                    df, ts, label.split("+"), vfrom, value, tol, step):
                 continue
             pending.append((label, value, side, outcome))
             for k in keys:
@@ -322,16 +350,33 @@ def check_levels(
 # Message text (kept short; AlertManager posts it URL-safe, so '+' is fine)
 # --------------------------------------------------------------------------
 def _marker(e: LevelEvent) -> str:
-    """⚪ undecided; 🟢 / 🔴 by which side of the level the bar closed on."""
-    if e.outcome == "UNDECIDED" or (e.outcome == "REJECTION" and e.trend == "Neutral"):
+    """⚪ undecided or MACD neutral; 🟢 / 🔴 by which side of the level the bar closed on."""
+    if e.outcome == "UNDECIDED" or e.trend == "Neutral":
         return "⚪"
     return "🟢" if e.close > e.value else "🔴"
 
 
+def _headline(outcome: str, bullish: bool, level_text: str, approach: str) -> str:
+    """Plain-language sentence for one outcome. Direction = side the bar closed on."""
+    d = "Bullish" if bullish else "Bearish"
+    if outcome == "REJECTION":
+        return f"{d} reversal at {level_text} (came {approach})"
+    if outcome == "BREAK":
+        return f"{d} trend continuation: {level_text}"
+    if outcome == "RETEST HELD":
+        return f"{d} trend continuation confirmed at {level_text}"
+    if outcome == "FAILED BREAK":
+        return f"{d} reversal (breakout failed) at {level_text}"
+    return f"{outcome} {level_text} {approach}"
+
+
 def format_events(symbol: str, events: list[LevelEvent]) -> str:
-    """One short line per (bar, outcome, approach, session). Levels that got the
-    same result on the same bar are merged into one sentence:
-    '🟢 QQQ BREAK PDC+PDH 667.60 and ORH 669.15 from below, close 669.45 (+0.28%, +0.04%) (10:20)'"""
+    """One short line per (bar, outcome, approach, session); levels with the same
+    result on the same bar are merged into one sentence:
+      '🟢 SPY Bullish reversal at PMH 717.70 (came from above), close 718.02 (+0.04%) (10:00)'
+      '🟢 SPY Bullish trend continuation: day high 719.65, close 721.19 (+0.21%) (11:30)'
+    Reversal = REJECTION (and FAILED BREAK); trend continuation = BREAK (and
+    RETEST HELD). The colour / direction is the side the bar CLOSED on."""
     groups: dict[tuple, list[LevelEvent]] = {}
     for e in sorted(events, key=lambda e: e.bar_time):
         groups.setdefault((e.bar_time, e.outcome, e.approach, e.session), []).append(e)
@@ -340,9 +385,10 @@ def format_events(symbol: str, events: list[LevelEvent]) -> str:
     for (bar_time, outcome, approach, session), grp in groups.items():
         grp = sorted(grp, key=lambda e: e.value)
         tag = "" if session == "regular" else f" [{session}]"
-        names = [f"{e.level} {e.value:.2f}" for e in grp]
+        names = [f"{pretty_label(e.level)} {e.value:.2f}" for e in grp]
         level_text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
         dists = ", ".join(f"{(e.close / e.value - 1.0) * 100.0:+.2f}%" for e in grp)
-        lines.append(f"{_marker(grp[0])} {symbol} {outcome} {level_text} {approach}, "
+        bullish = grp[0].close > grp[0].value
+        lines.append(f"{_marker(grp[0])} {symbol} {_headline(outcome, bullish, level_text, approach)}, "
                      f"close {grp[0].close:.2f} ({dists}) ({bar_time:%H:%M}){tag}")
     return "\n".join(lines)
