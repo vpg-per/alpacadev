@@ -30,7 +30,8 @@ is added to the alert. Use --no-levels to switch them off for a run.
 Swing highs/lows (swing.py: confirmed 5m swings of today's session) and the
 running day high/low (from 11:30) are watched too. Alerts read "Bullish reversal
 at ..." (a bounce) or "Bullish trend continuation: ..." (a break), and are only
-sent when the 5m MACD trend does not contradict them (config.LEVEL_MACD_FILTER).
+sent when the 5m MACD trend agrees with them; nothing is sent while it is
+Neutral (config.LEVEL_MACD_FILTER).
 
 Which indicators raise alerts is config.SIGNAL_INDICATORS (["macd"], ["rsi"] or
 both). Each indicator is checked independently and gets its own alert line
@@ -201,14 +202,13 @@ def filter_events_by_macd(events: list, base: pd.DataFrame) -> list:
     Direction = side the bar closed on (above the level = bullish, below = bearish).
       MACD Up      -> drop bearish alerts, keep bullish
       MACD Down    -> drop bullish alerts, keep bearish
-      MACD Neutral -> keep, shown with a white circle (config.LEVEL_MACD_NEUTRAL_SEND)
+      MACD Neutral -> drop (too many messages)
     UNDECIDED touches are never sent, so they are left alone. Switch the whole
     filter off with config.LEVEL_MACD_FILTER = False. No MACD column on the frame
     (e.g. SIGNAL_INDICATORS = ["rsi"]): no filtering."""
     if (not getattr(config, "LEVEL_MACD_FILTER", True) or not events
             or base is None or "MACDTrend" not in base.columns):
         return events
-    neutral_ok = getattr(config, "LEVEL_MACD_NEUTRAL_SEND", True)
     kept = []
     for e in events:
         trend = base["MACDTrend"].get(e.bar_time)
@@ -217,7 +217,7 @@ def filter_events_by_macd(events: list, base: pd.DataFrame) -> list:
             continue
         bullish = e.close > e.value
         against = (trend == "Up" and not bullish) or (trend == "Down" and bullish)
-        if against or (trend == "Neutral" and not neutral_ok):
+        if against or trend == "Neutral":
             log.info("Dropped %s %s %s %s (%s): 5m MACD is %s", e.symbol,
                      "bullish" if bullish else "bearish", e.outcome, e.level,
                      f"{e.bar_time:%H:%M}", trend)

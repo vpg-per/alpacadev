@@ -115,10 +115,9 @@ LEVEL_SYMBOLS = ["SPY", "GLD"]   # level alerts only for these; [] = none
 
 # 5m MACD confirmation of level alerts (main.py). Direction = side the bar closed
 # on (above = bullish, below = bearish). MACD Up drops bearish alerts, MACD Down
-# drops bullish ones; Neutral is sent with a white circle (or dropped if
-# LEVEL_MACD_NEUTRAL_SEND is False). Applies to every outcome except UNDECIDED.
+# drops bullish ones, and Neutral drops both. Applies to every outcome except
+# UNDECIDED.
 LEVEL_MACD_FILTER = True
-LEVEL_MACD_NEUTRAL_SEND = True
 
 # Day high/low (DH/DL): regular-session extreme BEFORE the bar, from DAYX_START.
 # They keep moving, so they may alert again after this many minutes.
