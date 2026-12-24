@@ -1,11 +1,11 @@
 """Level-touch alerts: tell me when price REACHES a key level from levels.py.
 
 Pure logic, no network and no config reads at call time beyond the defaults in
-LevelAlertSettings. main.py feeds it the 5-minute frame it has ALREADY fetched
-for the MACD analysis plus the SupportResistance it already built, so level
+LevelAlertSettings. main.py feeds it the config.LEVEL_RULE (15m) frame already
+built for the MACD analysis plus the SupportResistance it already built, so level
 alerts cost zero extra Alpaca/Yahoo requests.
 
-    events, new_state = check_levels(symbol, df_5m, sr, now, state, settings)
+    events, new_state = check_levels(symbol, df_15m, sr, now, state, settings)
     text = format_events(symbol, events)
 
 What counts as a touch
@@ -31,8 +31,8 @@ Which bars are examined (state-driven, no re-alerts)
   (optionally re-arming after rearm_min), and a daily alert cap.
 
 Sessions (config.LEVEL_SESSIONS) decide which families are watched and with
-what tolerance. The regular session (10:00-16:00) watches every family; the
-extended sessions (pre-market, after-hours, overnight) watch swing levels only,
+what tolerance. The regular session (09:30-16:00) watches every family; the
+extended sessions (after-hours, overnight) watch swing levels only,
 and 'overnight' accepts older bars because that data is delayed. A level
 only counts for bars that start after it exists (pre-market levels from
 09:30, opening range from 10:00), so a bar can never "touch" a level that it
@@ -98,7 +98,7 @@ class SessionRule:
 @dataclass
 class LevelAlertSettings:
     enabled: bool = config.LEVEL_ALERTS_ENABLED
-    base_rule: str = config.BASE_RULE
+    base_rule: str = getattr(config, "LEVEL_RULE", config.BASE_RULE)
     max_age_min: float = config.LEVEL_MAX_AGE_MIN
     catchup_min: float = config.LEVEL_CATCHUP_MIN
     rearm_min: float = config.LEVEL_REARM_MIN
@@ -133,14 +133,14 @@ class LevelEvent:
     close: float
     approach: str         # "from below" / "from above": side price came from
     outcome: str          # BREAK / REJECTION / UNDECIDED / RETEST HELD / FAILED BREAK
-    trend: str = ""       # 5m MACD trend on the touch bar ("Up"/"Down"/"Neutral"); set by main.py
+    trend: str = ""       # MACD trend on the touch bar ("Up"/"Down"/"Neutral"); set by main.py
 
 
 # --------------------------------------------------------------------------
 # Level collection
 # --------------------------------------------------------------------------
-def collect_levels(df: pd.DataFrame, sr: SupportResistance,
-                   now: pd.Timestamp) -> dict[str, tuple]:
+def collect_levels(df: pd.DataFrame, sr: SupportResistance, now: pd.Timestamp,
+                   base_rule: str | None = None) -> dict[str, tuple]:
     """{name: (value, valid_from[, valid_to])} of every static level at `now`:
     the families levels.build_levels labelled (PDH PDL PDC, PMH PML from
     09:30, ORH ORL from 10:00 once complete) plus today's confirmed swing
@@ -149,7 +149,7 @@ def collect_levels(df: pd.DataFrame, sr: SupportResistance,
     values = {k: v for k, v in sr.labeled().items() if k not in DYNAMIC}
     out = {name: (val, VALID_FROM.get(name, MIDNIGHT)) for name, val in values.items()}
     if getattr(config, "SWING_ENABLED", True):
-        out.update(swing_levels(df, now))
+        out.update(swing_levels(df, now, base_rule=base_rule))
     return out
 
 
@@ -227,8 +227,9 @@ def check_levels(
     state: dict | None = None,
     settings: LevelAlertSettings | None = None,
 ) -> tuple[list[LevelEvent], dict]:
-    """Return (new level events, updated state). `df` = closed 5m bars
-    (open/high/low/close, US/Eastern index); `sr` = levels.build_levels(...)
+    """Return (new level events, updated state). `df` = closed bars
+    (open/high/low/close, US/Eastern index) at
+    settings.base_rule; `sr` = levels.build_levels(...)
     as of `now`. The input state is never mutated."""
     s = settings or LevelAlertSettings()
     if not s.enabled or df is None or df.empty or sr is None:
@@ -254,7 +255,7 @@ def check_levels(
     since = max(pd.Timestamp(cursor), floor) if cursor else floor
     new_bars = closed.loc[(closed.index + step) > since]
 
-    levels = collect_levels(df, sr, now)
+    levels = collect_levels(df, sr, now, s.base_rule)
     vfrom = {n: v[1] for n, v in levels.items()}          # valid-from time per level
     vfrom.update({"DH": DAYX_START, "DL": DAYX_START})
     prev_close = df["close"].shift(1)
@@ -324,8 +325,10 @@ def check_levels(
                        else "REJECTION" if now_side == side else "BREAK")
             # Previous candle already touched this level: this is the same visit,
             # not a new one. Skip it (nothing recorded). A BREAK still alerts.
-            if outcome != "BREAK" and _prev_touched(
-                    df, ts, label.split("+"), vfrom, value, tol, step):
+            # A previous bar outside the enabled sessions (pre-market) never alerted,
+            # so it does not count.
+            if (outcome != "BREAK" and s.session_for((ts - step).time()) is not None
+                    and _prev_touched(df, ts, label.split("+"), vfrom, value, tol, step)):
                 continue
             pending.append((label, value, side, outcome))
             for k in keys:
@@ -390,5 +393,5 @@ def format_events(symbol: str, events: list[LevelEvent]) -> str:
         dists = ", ".join(f"{(e.close / e.value - 1.0) * 100.0:+.2f}%" for e in grp)
         bullish = grp[0].close > grp[0].value
         lines.append(f"{_marker(grp[0])} {symbol} {_headline(outcome, bullish, level_text, approach)}, "
-                     f"close {grp[0].close:.2f} ({dists}) ({bar_time:%H:%M}){tag}")
+                     f"close {grp[0].close:.2f} ({dists}) ({bar_time:%H:%M}){tag} [LevelAlert]")
     return "\n".join(lines)

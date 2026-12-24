@@ -6,7 +6,7 @@ Run with:
     python main.py SPY --end "2026-11-13 11:45"      # debug: data as of 11/13 11:45 AM ET
     python main.py SPY --end "11/13/2026 11:45 AM"   # same, US format
     python main.py --dry-run                # analyze/print only: no alert, no state
-    python main.py IWM,QQQ --level-symbols SPY	# None, since SPY and GLD aren't in this run
+    python main.py IWM,QQQ --level-symbols SPY	# level alerts for SPY/GLD only, so none here
 
 --end is for debugging: times are US/Eastern, the analysis sees only bars
 closed by then, and no alert is sent and no state is written.
@@ -23,14 +23,14 @@ the current price are shown, e.g.
 (2 per side before 10:00, 3 from 10:00). "[above all]" / "[below all]" is
 prefixed when price is outside every named level.
 
-Level-touch alerts (levelAlerts.py) use the 5m frame already fetched for the
-MACD analysis -- no extra data requests. When a closed bar's price path touches
+Level-touch alerts (levelAlerts.py) use the 15m frame (config.LEVEL_RULE) built
+for the MACD analysis -- no extra data requests. When a closed bar's price path touches
 a level (PDH PDL PDC PMH PML ORH ORL; near-identical levels count as one) a line
 is added to the alert. Use --no-levels to switch them off for a run.
-Swing highs/lows (swing.py: confirmed 5m swings of today's session) and the
+Swing highs/lows (swing.py: confirmed 15m swings of the last 24h) and the
 running day high/low (from 11:30) are watched too. Alerts read "Bullish reversal
 at ..." (a bounce) or "Bullish trend continuation: ..." (a break), and are only
-sent when the 5m MACD trend agrees with them; nothing is sent while it is
+sent when the 15m MACD trend agrees with them; nothing is sent while it is
 Neutral (config.LEVEL_MACD_FILTER).
 
 Which indicators raise alerts is config.SIGNAL_INDICATORS (["macd"], ["rsi"] or
@@ -41,7 +41,7 @@ key (MACD keeps the plain symbol key; others use "SYM:rsi").
 Fewer messages: everything found in a run goes out as ONE Telegram message,
 with ONE block per symbol (MACD line, touch line, levels line). MACD alerts
 are not time-limited (they also fire after 16:00 ET); level-touch alerts
-cover the regular session, and swing alerts also run pre-market, after-hours and
+cover the regular session from 09:30, and swing alerts also run after-hours and
 overnight (delayed overnight data is accepted, see config.LEVEL_SESSIONS).
 """
 import argparse
@@ -106,10 +106,10 @@ def parse_args(argv=None):
                         help="Analyze and print, but don't send alerts or record state.")
     parser.add_argument("--level-symbols", default="", metavar="SYMS",
                         help="Comma-separated symbols to add to config.LEVEL_SYMBOLS "
-                             "(default: add all the run's symbols).")
+                             "(default: config.LEVEL_SYMBOLS only).")
     args = parser.parse_args(argv)
     args.symbols = parse_symbols(args.symbols)
-    extra = parse_symbols([args.level_symbols]) if args.level_symbols else args.symbols
+    extra = parse_symbols([args.level_symbols]) if args.level_symbols else []
     args.level_symbols = list(dict.fromkeys([*config.LEVEL_SYMBOLS, *extra]))  # no duplicates
     args.tail_tf = [t.strip() for t in args.tail_tf.split(",") if t.strip()]
     args.dry_run = args.dry_run or args.end is not None
@@ -198,7 +198,7 @@ def build_message(result: AnalysisResult, sig: Signal | None = None) -> str:
 
 
 def filter_events_by_macd(events: list, base: pd.DataFrame) -> list:
-    """Confirm level alerts with the 5m MACD trend on the bar that produced them.
+    """Confirm level alerts with the MACD trend (`base` = level frame, 15m) on the bar that produced them.
     Direction = side the bar closed on (above the level = bullish, below = bearish).
       MACD Up      -> drop bearish alerts, keep bullish
       MACD Down    -> drop bullish alerts, keep bearish
@@ -218,7 +218,7 @@ def filter_events_by_macd(events: list, base: pd.DataFrame) -> list:
         bullish = e.close > e.value
         against = (trend == "Up" and not bullish) or (trend == "Down" and bullish)
         if against or trend == "Neutral":
-            log.info("Dropped %s %s %s %s (%s): 5m MACD is %s", e.symbol,
+            log.info("Dropped %s %s %s %s (%s): level-bar MACD is %s", e.symbol,
                      "bullish" if bullish else "bearish", e.outcome, e.level,
                      f"{e.bar_time:%H:%M}", trend)
             continue
@@ -283,12 +283,12 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
         # Level-touch alerts on the SAME 5m frame (no extra requests). A dry run
         # ignores saved state so you can always see what would alert.
         touch_text = ""
-        if level_settings.enabled and sr is not None:
+        if level_settings.enabled and sr is not None and sym in args.level_symbols:
             try:
                 lvl_state = None if args.dry_run else state.get("_levels", {}).get(sym)
                 events, level_updates[sym] = check_levels(
-                    sym, result.frames[config.BASE_RULE], sr, now, lvl_state, level_settings)
-                events = filter_events_by_macd(events, result.frames[config.BASE_RULE])
+                    sym, result.frames[level_settings.base_rule], sr, now, lvl_state, level_settings)
+                events = filter_events_by_macd(events, result.frames[level_settings.base_rule])
                 touch_text = format_events(sym, events) if events else ""
             except Exception:
                 log.exception("Level check failed for %s", sym)
@@ -310,7 +310,7 @@ def main(argv=None, analyzer: SignalAnalyzer | None = None, now: pd.Timestamp | 
                     sig_msgs.append(build_message(result, sig))
 
         levels_str = ""
-        if sig_msgs and sr is not None and sym in config.LEVEL_SYMBOLS:
+        if sig_msgs and sr is not None and sym in args.level_symbols:
             base = result.frames[config.BASE_RULE]
             last_close = float(base["close"].iloc[-1])
             levels_str = levels_text(sr, last_close)

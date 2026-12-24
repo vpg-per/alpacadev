@@ -106,14 +106,15 @@ STATE_KEY = "alpaca_alerts"              # row id: use another key per project/e
 # Alert when a bar's price path TOUCHES a level from levels.py. Runs inside
 # main.py on the 5m frame that was already fetched for the MACD analysis.
 LEVEL_ALERTS_ENABLED = True
+LEVEL_RULE = "15min"          # bars for level touches, swings and their MACD filter (must be in TIMEFRAMES)
 LEVEL_MAX_AGE_MIN = 10        # no saved state: only bars that closed within this many minutes
 LEVEL_CATCHUP_MIN = 10        # with saved state: also catch bars missed by skipped runs, up to this old
 LEVEL_REARM_MIN = 0           # 0 = each level alerts once per day; N = may alert again after N min
 LEVEL_MAX_ALERTS_PER_DAY = 50 # per symbol, all levels together (follow-ups count too)
-LEVEL_RETEST_BARS = 6         # 5m bars to wait for a follow-up after Undecided / Break
+LEVEL_RETEST_BARS = 2         # LEVEL_RULE bars (2 x 15m = 30 min) to wait for a follow-up after Undecided / Break
 LEVEL_SYMBOLS = ["SPY", "GLD"]   # level alerts only for these; [] = none
 
-# 5m MACD confirmation of level alerts (main.py). Direction = side the bar closed
+# LEVEL_RULE (15m) MACD confirmation of level alerts (main.py). Direction = side the bar closed
 # on (above = bullish, below = bearish). MACD Up drops bearish alerts, MACD Down
 # drops bullish ones, and Neutral drops both. Applies to every outcome except
 # UNDECIDED.
@@ -124,7 +125,7 @@ LEVEL_MACD_FILTER = True
 DAYX_START = dt_time(11, 30)
 LEVEL_DAYX_REARM_MIN = 30
 
-# Swing high/low levels (swing.py): last 24h of 5m bars, any session, confirmed
+# Swing high/low levels (swing.py): last 24h of LEVEL_RULE bars, any session, confirmed
 # swings only. A swing = highest/lowest of SWING_LEFT bars before and SWING_RIGHT
 # bars after; it must be SWING_MIN_MOVE_PCT % away from the previous opposite
 # swing. Keep the last SWING_KEEP unbroken swings per side.
@@ -137,7 +138,7 @@ SWING_LOOKBACK_HOURS = 24     # swings come from this many hours of bars (any se
 SWING_RECENT_BROKEN_MIN = 60  # a swing broken this recently is still checked
 
 # MACD alerts are NOT time-limited (they also fire after 16:00 ET). Level-touch
-# alerts only fire inside the sessions below (regular session, 09:30-16:00).
+# alerts only fire inside the ENABLED sessions below (pre-market is off).
 
 # Sessions. A bar is judged by the session its START time falls in; sessions
 # that are disabled (or gaps between them) produce no level alerts.
@@ -153,14 +154,14 @@ SWING_RECENT_BROKEN_MIN = 60  # a swing broken this recently is still checked
 #              Break (other side) or Rejection (same side), else Undecided.
 _SWING_ONLY = ["SWH", "SWL"]
 LEVEL_SESSIONS = [
-    {"name": "regular", "start": dt_time(10, 00), "end": dt_time(16, 0), "enabled": True,
+    {"name": "regular", "start": dt_time(9, 30), "end": dt_time(16, 0), "enabled": True,
      "tol_pct": 0.03,
      "families": ["PDH", "PDL", "PDC", "PMH", "PML", "ORH", "ORL", "SWH", "SWL", "DH", "DL"]},
-    # Swing alerts around the clock. Extended-hours bars are thin, so the touch
+    # Swing alerts after hours and overnight (pre-market is disabled). Extended-hours bars are thin, so the touch
     # tolerance is wider. Sessions cannot wrap midnight, hence two overnight rows.
     # lag_min: overnight bars come from Alpaca "boats" only (no Yahoo patch) and
     # arrive 15+ min late, so bars up to that much older are still alerted.
-    {"name": "premarket", "start": dt_time(4, 0), "end": dt_time(10, 0), "enabled": True,
+    {"name": "premarket", "start": dt_time(4, 0), "end": dt_time(9, 30), "enabled": False,
      "tol_pct": 0.05, "families": _SWING_ONLY},
     {"name": "afterhours", "start": dt_time(16, 0), "end": dt_time(20, 0), "enabled": True,
      "tol_pct": 0.05, "families": _SWING_ONLY},
