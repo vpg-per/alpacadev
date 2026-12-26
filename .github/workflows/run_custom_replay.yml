@@ -1,4 +1,4 @@
-name: Run analysis
+name: Custom run
 
 on:
   push:
@@ -45,7 +45,7 @@ jobs:
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
     # Fixed: Corrected alignment for 'env:'. It must sit exactly flush under the target step execution block.
-    - name: Run Candle analysis
+    - name: Custom run analysis
       env:
         TELE_CHAT_ID: ${{ vars.TELE_CHAT_ID }}
         TELE_TOKEN: ${{ vars.TELE_TOKEN }}
@@ -58,7 +58,7 @@ jobs:
       # On push/schedule triggers the input is unset, so this always
       # falls through to the normal analysis run.
       run: |
-        python ${{ inputs.python_file }} --level-symbols ${{ inputs.command_arguments }}
+        python ${{ inputs.python_file }} ${{ inputs.command_arguments }}
 
     # Added: Automatic log purging step right after your script runs
     - name: Delete old workflow runs
